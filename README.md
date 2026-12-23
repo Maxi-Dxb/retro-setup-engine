@@ -33,15 +33,18 @@ Made on 2026-12-24:
 
 ## What setup does
 
-1. **Backup:** copies `inis` of the current install to `<engineRoot>\Backups\pcsx2-<yyyyMMdd-HHmmss>\inis`.
-2. **Settings:** writes `inis\PCSX2.ini` and `portable.ini` in `packageDirectory`.
+1. **Backup:** copies `inis`, `gamesettings` and `inputprofiles` of the current install to
+   `<engineRoot>\Backups\pcsx2-<yyyyMMdd-HHmmss>`.
+2. **Settings:** copies the user's `gamesettings`, `inputprofiles`, `cheats`, `patches`, `textures`, `covers`,
+   `snaps` and `videos` from the current install, a linked folder as the same link. Then writes `inis\PCSX2.ini` and `portable.ini` in `packageDirectory`.
 3. **Saves:** makes `memcards` and `sstates` in `packageDirectory` junctions to
    `<engineRoot>\saves\pcsx2\saves` and `...\states`. Real folders in the current install are copied there
    first and stay as they are.
 
 A saved game is never overwritten. When the save folder holds a different card with the same name,
 that one stays and the other goes to `incoming-<yyyyMMdd-HHmmss>` in the save folder.
-A folder memory card counts as one card.
+A folder memory card counts as one card, and a card appears under its name only when all of it is copied.
+Until then it is `.retro-engine-copy-<8 hex digits>`; one left by a killed run is removed by the next.
 
 ## Use
 
@@ -71,8 +74,11 @@ Request (UTF-8 JSON, all fields required):
   and neither may contain `engineRoot`.
 - `resolution` is `720P`, `1080P`, `1440P` or `4K`.
 - Progress file, replaced whole: `{"step":"backup|settings|saves|done","percent":0-100}`
-- Result file: `{"ok":true,"executable":"pcsx2-qt.exe","backup":null,"error":null}`
+- Result file: `{"ok":true,"executable":"pcsx2-qt.exe","backup":null,"incoming":null,"error":null}`
   `backup` is the `pcsx2-<yyyyMMdd-HHmmss>` folder, also when a later step fails, or `null` without one.
+  `incoming` is the folder that holds saves which conflict with the active ones, from this run or stored
+  by an earlier one, or `null`. When memory cards and states both conflict it is the memory cards' folder.
+  All five fields are always there.
 - Error codes: `BadRequest`, `Elevated`, `BackupFailed`, `SettingsFailed`, `SavesFailed`.
 - Exit code 0 only when `ok` is true. Without a usable `resultPath` nothing is written.
 - The engine refuses to run elevated.

@@ -17,10 +17,14 @@ function Test-PathInside([string]$Path, [string]$Folder) {
     return ((Get-FullPath $Path) + '\').StartsWith((Get-FullPath $Folder) + '\', [StringComparison]::OrdinalIgnoreCase)
 }
 
+function Test-Taken([string]$Path) {
+    return [IO.Directory]::Exists($Path) -or [IO.File]::Exists($Path)
+}
+
 # The path itself, or the path with -2, -3... when it is taken.
 function Get-FreePath([string]$Path) {
     $free = $Path
-    for ($number = 2; [IO.Directory]::Exists($free) -or [IO.File]::Exists($free); $number++) { $free = "$Path-$number" }
+    for ($number = 2; Test-Taken $free; $number++) { $free = "$Path-$number" }
     return $free
 }
 
@@ -38,6 +42,16 @@ function Get-LinkTarget([string]$Path) {
 
 function Test-LinkTo([string]$Path, [string]$Target) {
     return (Test-FolderLink $Path) -and (Get-LinkTarget $Path) -eq (Get-FullPath $Target)
+}
+
+# The first link on the way from the root to the path below it, as a path below the root, or $null.
+function Find-Link([string]$Root, [string]$Relative) {
+    $path = ''
+    foreach ($part in $Relative.Trim('\').Split('\')) {
+        $path += "\$part"
+        if (Test-FolderLink "$Root$path") { return $path }
+    }
+    return $null
 }
 
 function New-Junction([string]$Path, [string]$Target) {
@@ -79,27 +93,52 @@ function Test-SameFile([string]$First, [string]$Second) {
     return (Get-Sha256 $First) -ceq (Get-Sha256 $Second)
 }
 
-# Copies one file. The target name appears only when the copy is complete, and is never overwritten.
+# Copies one file and checks it. A killed copy leaves half a file, so the target must be under a temporary
+# name that Move-Complete changes afterwards.
 function Copy-VerifiedFile([string]$Source, [string]$Target) {
     $ErrorActionPreference = 'Stop'
     [void][IO.Directory]::CreateDirectory([IO.Path]::GetDirectoryName($Target))
-    $temp = "$Target." + [Guid]::NewGuid().ToString('N').Substring(0, 8) + '.tmp'
-    try {
-        [IO.File]::Copy($Source, $temp, $false)
-        [IO.File]::SetAttributes($temp, 'Normal')
-        $stream = [IO.File]::Open($temp, 'Open', 'ReadWrite', 'None')
-        try { $stream.Flush($true) } finally { $stream.Dispose() }
-        if ((Get-Sha256 $Source) -cne (Get-Sha256 $temp)) { throw "The copy of $Source is not identical" }
+    [IO.File]::Copy($Source, $Target, $false)
+    [IO.File]::SetAttributes($Target, 'Normal')
+    $stream = [IO.File]::Open($Target, 'Open', 'ReadWrite', 'None')
+    try { $stream.Flush($true) } finally { $stream.Dispose() }
+    if ((Get-Sha256 $Source) -cne (Get-Sha256 $Target)) { throw "The copy of $Source is not identical" }
 
-        $kept = [IO.File]::GetAttributes($Source) -band [IO.FileAttributes]'ReadOnly, Hidden, System, Archive'
-        if ([int]$kept -ne 0) { [IO.File]::SetAttributes($temp, $kept) }
-        [IO.File]::Move($temp, $Target)
-    }
-    finally {
-        if ([IO.File]::Exists($temp)) {
-            [IO.File]::SetAttributes($temp, 'Normal')
-            [IO.File]::Delete($temp)
+    $kept = [IO.File]::GetAttributes($Source) -band [IO.FileAttributes]'ReadOnly, Hidden, System, Archive'
+    if ([int]$kept -ne 0) { [IO.File]::SetAttributes($Target, $kept) }
+}
+
+# Gives a finished file or folder its real name in one step. Never overwrites.
+function Move-Complete([string]$Source, [string]$Target) {
+    $ErrorActionPreference = 'Stop'
+    for ($attempt = 1; ; $attempt++) {
+        if (Test-Taken $Target) { throw "$Target exists already" }
+        try {
+            if ([IO.File]::Exists($Source)) { [IO.File]::Move($Source, $Target) }
+            else { [IO.Directory]::Move($Source, $Target) }
+            return
         }
+        catch {
+            # A virus scanner that still reads the new files blocks the rename for a moment.
+            if ($attempt -ge 10) { throw }
+            Start-Sleep -Milliseconds 200
+        }
+    }
+}
+
+# Deletes a file or folder that the engine or the PCSX2 package made. Not for user data.
+# A link, or one anywhere in it, stops this before anything is deleted.
+function Remove-OwnItem([string]$Path) {
+    $ErrorActionPreference = 'Stop'
+    if (Test-FolderLink $Path) { throw "$Path is a link" }
+    $tree = Get-FileTree $Path
+    foreach ($file in $tree.Files) {
+        [IO.File]::SetAttributes("$Path$file", 'Normal')
+        [IO.File]::Delete("$Path$file")
+    }
+    foreach ($folder in @($tree.Folders | Sort-Object Length -Descending)) {
+        [IO.File]::SetAttributes("$Path$folder", 'Directory')
+        [IO.Directory]::Delete("$Path$folder", $false)
     }
 }
 
@@ -113,7 +152,7 @@ function Remove-CopiedFile([string]$Source, [string]$Copy) {
 
 # Everything below a file or folder, as paths to add to the given one: '' is the item itself.
 # A link inside stops it: following one could leave the folder, and skipping one could lose a save.
-function Get-FileTree([string]$Path) {
+function Get-FileTree([string]$Path, [switch]$SkipLinks) {
     $ErrorActionPreference = 'Stop'
     $comparer = [StringComparer]::OrdinalIgnoreCase
     $files = New-Object 'Collections.Generic.HashSet[string]' $comparer
@@ -128,7 +167,9 @@ function Get-FileTree([string]$Path) {
             foreach ($item in ([IO.DirectoryInfo]"$Path$folder").GetFileSystemInfos()) {
                 $relative = "$folder\$($item.Name)"
                 if ($item -is [IO.FileInfo]) { [void]$files.Add($relative) }
-                elseif (Test-FolderLink $item.FullName) { throw "There is a link inside the folder: $($item.FullName)" }
+                elseif (Test-FolderLink $item.FullName) {
+                    if (-not $SkipLinks) { throw "There is a link inside the folder: $($item.FullName)" }
+                }
                 else { $waiting.Enqueue($relative) }
             }
         }
@@ -138,24 +179,33 @@ function Get-FileTree([string]$Path) {
 
 # --- Settings ----------------------------------------------------------------
 
-# Copies inis into a new folder below the backup root and returns that folder, or $null without any settings.
-function Backup-Settings([string]$CurrentDirectory, [string]$BackupRoot) {
+# Copies the settings folders into a new folder below the backup root and returns that folder, or $null
+# when there are none. Folders are paths below the current install. Except for inis itself, a linked folder
+# is left out: setup never changes what it points to.
+function Backup-Settings([string]$CurrentDirectory, [string]$BackupRoot, [string[]]$Folders = @('\inis', '\gamesettings', '\inputprofiles')) {
     $ErrorActionPreference = 'Stop'
-    $source = "$CurrentDirectory\inis"
-    if (-not $CurrentDirectory -or -not [IO.Directory]::Exists($source)) { return $null }
-    $tree = Get-FileTree $source
-    if ($tree.Files.Count -eq 0) { return $null }
+    if (-not $CurrentDirectory) { return $null }
+    $files = New-Object 'Collections.Generic.HashSet[string]' ([StringComparer]::OrdinalIgnoreCase)
+    foreach ($folder in $Folders) {
+        if (-not [IO.Directory]::Exists("$CurrentDirectory$folder")) { continue }
+        if ($folder -ne '\inis' -and (Find-Link $CurrentDirectory $folder)) { continue }
+        foreach ($file in (Get-FileTree "$CurrentDirectory$folder" -SkipLinks).Files) { [void]$files.Add("$folder$file") }
+    }
+    if ($files.Count -eq 0) { return $null }
 
-    $folder = Get-FreePath ("$BackupRoot\pcsx2-" + (Get-Date).ToString('yyyyMMdd-HHmmss', [Globalization.CultureInfo]::InvariantCulture))
+    $backup = Get-FreePath ("$BackupRoot\pcsx2-" + (Get-Date).ToString('yyyyMMdd-HHmmss', [Globalization.CultureInfo]::InvariantCulture))
     # Gets its real name last, so a folder with that name is always a complete backup.
-    foreach ($file in $tree.Files) { Copy-VerifiedFile "$source$file" "$folder.partial\inis$file" }
-    [IO.Directory]::Move("$folder.partial", $folder)
-    return $folder
+    $partial = Get-FreePath "$backup.partial"
+    foreach ($file in $files) { Copy-VerifiedFile "$CurrentDirectory$file" "$partial$file" }
+    Move-Complete $partial $backup
+    return $backup
 }
 
 # Copies settings into the new install. Unlike a save, a file there is replaced and made writable.
 function Copy-SettingsFolder([string]$Source, [string]$Target) {
     $ErrorActionPreference = 'Stop'
+    # Never write through a link: it could lead to the user's own files.
+    if (Test-FolderLink $Target) { [IO.Directory]::Delete($Target, $false) }
     foreach ($file in (Get-FileTree $Source).Files) {
         [void][IO.Directory]::CreateDirectory([IO.Path]::GetDirectoryName("$Target$file"))
         if ([IO.File]::Exists("$Target$file")) { [IO.File]::SetAttributes("$Target$file", 'Normal') }
@@ -164,61 +214,166 @@ function Copy-SettingsFolder([string]$Source, [string]$Target) {
     }
 }
 
-# --- Saved games -------------------------------------------------------------
+# --- Other user data ---------------------------------------------------------
 
-# True when adding the source to the target only adds files. False when a file differs, when a file meets
-# a folder, or when each side has files of its own: mixing two folder memory cards would damage both.
-function Test-Mergeable([string]$Source, [string]$Target) {
+# Everything in the given folders below the root: folders before their content, and links as links.
+# When a link leads to another folder below the root, that folder is listed too, because it moves along.
+function Get-UserItems([string]$Root, [string[]]$Folders) {
     $ErrorActionPreference = 'Stop'
-    if (-not [IO.File]::Exists($Target) -and -not [IO.Directory]::Exists($Target)) { return $true }
+    $seen = New-Object 'Collections.Generic.HashSet[string]' ([StringComparer]::OrdinalIgnoreCase)
+    $waiting = New-Object 'Collections.Generic.Queue[string]'
+    foreach ($folder in $Folders) { $waiting.Enqueue($folder) }
+    while ($waiting.Count -gt 0) {
+        $folder = $waiting.Dequeue()
+        $link = Find-Link $Root $folder
+        if ($link) { $folder = $link }
+        if (-not $seen.Add($folder) -or -not [IO.Directory]::Exists("$Root$folder")) { continue }
+        if ($link) {
+            $target = Get-LinkTarget "$Root$link"
+            if (-not [IO.Path]::IsPathRooted($target)) { $target = [IO.Path]::GetDirectoryName("$Root$link") + "\$target" }
+            $target = Get-FullPath $target
+            [pscustomobject]@{ Kind = 'Link'; Path = $link; Target = $target; Length = 0 }
+            if ((Test-PathInside $target $Root) -and $target.Length -gt $Root.Length) { $waiting.Enqueue($target.Substring($Root.Length)) }
+            continue
+        }
+        [pscustomobject]@{ Kind = 'Folder'; Path = $folder; Target = $null; Length = 0 }
+        foreach ($item in ([IO.DirectoryInfo]"$Root$folder").GetFileSystemInfos()) {
+            if ($item -is [IO.FileInfo]) { [pscustomobject]@{ Kind = 'File'; Path = "$folder\$($item.Name)"; Target = $null; Length = $item.Length } }
+            else { $waiting.Enqueue("$folder\$($item.Name)") }
+        }
+    }
+}
+
+# Copies folders of the current install into the new one, over packaged files of the same name. These can be
+# many gigabytes, so only the length is compared. Progress goes from one percentage to the other by size.
+function Copy-UserFolders([string]$Current, [string]$Package, [string[]]$Folders, [string]$ProgressPath, [int]$From, [int]$To) {
+    $ErrorActionPreference = 'Stop'
+    $items = @(Get-UserItems $Current $Folders)
+    # One extra per file, so that many small or empty files count as well.
+    $total = [long]0
+    foreach ($item in $items) { if ($item.Kind -eq 'File') { $total += $item.Length + 1 } }
+    $done = [long]0
+    $shown = $From
+    foreach ($item in $items) {
+        $target = "$Package$($item.Path)"
+        if ($item.Kind -eq 'File') {
+            if ([IO.Directory]::Exists($target)) { Remove-OwnItem $target }
+            if ([IO.File]::Exists($target)) { [IO.File]::SetAttributes($target, 'Normal') }
+            $source = "$Current$($item.Path)"
+            [IO.File]::Copy($source, $target, $true)
+            [IO.File]::SetAttributes($target, 'Normal')
+            $length = $item.Length
+            # The length of a file link is that of the link, not of the file it stands for.
+            if ([IO.File]::GetAttributes($source) -band [IO.FileAttributes]::ReparsePoint) {
+                $stream = [IO.File]::OpenRead($source)
+                try { $length = $stream.Length } finally { $stream.Dispose() }
+            }
+            if (([IO.FileInfo]$target).Length -ne $length) { throw "The copy of $source is not complete" }
+            $done += $item.Length + 1
+            $percent = $From + [int][Math]::Floor(($To - $From) * ($done / $total))
+            if ($percent -gt $shown) {
+                $shown = $percent
+                Write-EngineProgress $ProgressPath 'settings' $percent
+            }
+            continue
+        }
+        # A link here was made by an earlier run that did not finish. Only the link goes.
+        $old = Find-Link $Package $item.Path
+        if ($old) { [IO.Directory]::Delete("$Package$old", $false) }
+        if ([IO.File]::Exists($target) -or ($item.Kind -eq 'Link' -and [IO.Directory]::Exists($target))) { Remove-OwnItem $target }
+        if ($item.Kind -eq 'Folder') { [void][IO.Directory]::CreateDirectory($target) }
+        else {
+            [void][IO.Directory]::CreateDirectory([IO.Path]::GetDirectoryName($target))
+            New-Junction $target $item.Target
+        }
+    }
+}
+
+# --- Saved games -------------------------------------------------------------
+# A card is a file or a folder directly in a save folder. It is always handled as a whole, because
+# mixing the files of two folder memory cards would damage both.
+
+# True when the target holds every file and folder of the source, byte for byte.
+function Test-Holds([string]$Target, [string]$Source) {
+    $ErrorActionPreference = 'Stop'
+    if (-not (Test-Taken $Target)) { return $false }
     $from = Get-FileTree $Source
     $to = Get-FileTree $Target
-    if ($from.Files.Overlaps($to.Folders) -or $to.Files.Overlaps($from.Folders)) { return $false }
-    if (-not $from.Files.IsSubsetOf($to.Files) -and -not $to.Files.IsSubsetOf($from.Files)) { return $false }
+    if (-not $from.Files.IsSubsetOf($to.Files) -or -not $from.Folders.IsSubsetOf($to.Folders)) { return $false }
     foreach ($file in $from.Files) {
-        if ($to.Files.Contains($file) -and -not (Test-SameFile "$Source$file" "$Target$file")) { return $false }
+        if (-not (Test-SameFile "$Source$file" "$Target$file")) { return $false }
     }
     return $true
 }
 
-# True when the target already holds every file of the source, byte for byte.
-function Test-Holds([string]$Target, [string]$Source) {
-    if (-not [IO.File]::Exists($Target) -and -not [IO.Directory]::Exists($Target)) { return $false }
-    return (Get-FileTree $Source).Files.IsSubsetOf((Get-FileTree $Target).Files) -and (Test-Mergeable $Source $Target)
+# The temporary name of a card that is being copied. A killed run leaves one behind.
+function Test-Leftover([string]$Name) {
+    return $Name -cmatch '^\.retro-engine-copy-[0-9a-f]{8}\z'
 }
 
-# Copies saves into the save folder and leaves the source as it is. Each card (a file or a folder directly in
-# the source) goes in as a whole. One that conflicts goes to incoming-<time> in the save folder instead.
-# Returns one object per file: the source and the identical copy.
-function Copy-SaveFolder([string]$Source, [string]$SaveFolder) {
-    $ErrorActionPreference = 'Stop'
-    [void][IO.Directory]::CreateDirectory($SaveFolder)
-    $incoming = $null
-    foreach ($item in [IO.Directory]::GetFileSystemEntries($Source)) {
-        $name = [IO.Path]::GetFileName($item)
-        if (Test-FolderLink $item) { throw "There is a link inside the folder: $item" }
-        $target = "$SaveFolder\$name"
-        if (-not (Test-Mergeable $item $target)) {
-            # An earlier run may have stored the same conflict already.
-            $target = [IO.Directory]::GetDirectories($SaveFolder, 'incoming-*') | ForEach-Object { "$_\$name" } |
-                Where-Object { Test-Holds $_ $item } | Select-Object -First 1
-            if (-not $target) {
-                if (-not $incoming) {
-                    $incoming = Get-FreePath ("$SaveFolder\incoming-" + (Get-Date).ToString('yyyyMMdd-HHmmss', [Globalization.CultureInfo]::InvariantCulture))
-                }
-                $target = "$incoming\$name"
-            }
-        }
-        $tree = Get-FileTree $item
-        foreach ($folder in $tree.Folders) { [void][IO.Directory]::CreateDirectory("$target$folder") }
-        foreach ($file in $tree.Files) {
-            if (-not [IO.File]::Exists("$target$file")) { Copy-VerifiedFile "$item$file" "$target$file" }
-            [pscustomobject]@{ Source = "$item$file"; Copy = "$target$file" }
-        }
+# The source of a leftover is still complete, because it is deleted only after the copy has its real name.
+function Remove-Leftovers([string]$Folder) {
+    foreach ($item in [IO.Directory]::GetFileSystemEntries($Folder)) {
+        if (-not (Test-Leftover ([IO.Path]::GetFileName($item)))) { continue }
+        try { Remove-OwnItem $item }
+        catch { [Console]::Error.WriteLine("Leftover not removed: $($_.Exception.Message)") }
     }
 }
 
+# Copies one card. It gets its real name only when all of it is there and checked.
+function Copy-Card([string]$Source, [string]$Target, [string]$SaveFolder) {
+    $ErrorActionPreference = 'Stop'
+    $temp = "$SaveFolder\.retro-engine-copy-" + [Guid]::NewGuid().ToString('N').Substring(0, 8)
+    try {
+        $tree = Get-FileTree $Source
+        foreach ($folder in $tree.Folders) { [void][IO.Directory]::CreateDirectory("$temp$folder") }
+        foreach ($file in $tree.Files) { Copy-VerifiedFile "$Source$file" "$temp$file" }
+        $copy = Get-FileTree $temp
+        if (-not $tree.Files.SetEquals($copy.Files) -or -not $tree.Folders.SetEquals($copy.Folders)) { throw "The copy of $Source is not complete" }
+        [void][IO.Directory]::CreateDirectory([IO.Path]::GetDirectoryName($Target))
+        Move-Complete $temp $Target
+    }
+    finally { if (Test-Taken $temp) { Remove-Leftovers $SaveFolder } }
+}
+
+# Copies saves into the save folder and leaves the source as it is. A card whose name is taken by a different
+# one goes to incoming-<time> in the save folder instead.
+# Returns Files, the source and the identical copy of each file, and Incoming, the folder with conflicts or $null.
+function Copy-SaveFolder([string]$Source, [string]$SaveFolder) {
+    $ErrorActionPreference = 'Stop'
+    [void][IO.Directory]::CreateDirectory($SaveFolder)
+    Remove-Leftovers $SaveFolder
+    $new = $null
+    $known = $null
+    $files = @(foreach ($item in [IO.Directory]::GetFileSystemEntries($Source)) {
+            $name = [IO.Path]::GetFileName($item)
+            if (Test-Leftover $name) { continue }
+            if (Test-FolderLink $item) { throw "There is a link inside the folder: $item" }
+            $target = "$SaveFolder\$name"
+            if (-not (Test-Taken $target)) { Copy-Card $item $target $SaveFolder }
+            elseif (-not (Test-Holds $target $item)) {
+                # An earlier run may have stored the same conflict already.
+                $folder = [IO.Directory]::GetDirectories($SaveFolder, 'incoming-*') |
+                    Where-Object { Test-Holds "$_\$name" $item } | Select-Object -First 1
+                if ($folder) { if ($folder -ne $new) { $known = $folder } }
+                else {
+                    if (-not $new) {
+                        $new = Get-FreePath ("$SaveFolder\incoming-" + (Get-Date).ToString('yyyyMMdd-HHmmss', [Globalization.CultureInfo]::InvariantCulture))
+                    }
+                    $folder = $new
+                    Copy-Card $item "$folder\$name" $SaveFolder
+                }
+                $target = "$folder\$name"
+            }
+            foreach ($file in (Get-FileTree $item).Files) { [pscustomobject]@{ Source = "$item$file"; Copy = "$target$file" } }
+        })
+    $incoming = $new
+    if (-not $incoming) { $incoming = $known }
+    return [pscustomobject]@{ Files = $files; Incoming = $incoming }
+}
+
 # Makes LinkPath a junction to the save folder. Files in a real folder at LinkPath are moved in first.
+# Returns the folder with conflicting saves, or nothing.
 function Join-SaveFolder([string]$LinkPath, [string]$SaveFolder) {
     $ErrorActionPreference = 'Stop'
     $link = Get-FullPath $LinkPath
@@ -230,9 +385,11 @@ function Join-SaveFolder([string]$LinkPath, [string]$SaveFolder) {
     Assert-Junction $link $save
     if (Test-FolderLink $link) { [IO.Directory]::Delete($link, $false) }
     elseif ([IO.Directory]::Exists($link)) {
+        Remove-Leftovers $link
         # Sources are deleted only after everything was copied.
-        $copies = @(Copy-SaveFolder $link $save)
-        foreach ($pair in $copies) { Remove-CopiedFile $pair.Source $pair.Copy }
+        $copied = Copy-SaveFolder $link $save
+        foreach ($pair in $copied.Files) { Remove-CopiedFile $pair.Source $pair.Copy }
+        $copied.Incoming
         # Longest path first is deepest first. Not recursive: a file that appeared meanwhile makes it fail.
         foreach ($folder in @((Get-FileTree $link).Folders | Sort-Object Length -Descending)) {
             [IO.File]::SetAttributes("$link$folder", 'Directory')

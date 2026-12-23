@@ -99,13 +99,23 @@ Describe 'Join-SaveFolder' {
         Get-Files $incoming[0] | Should Be '\Mcd001.ps2\_pcsx2_superblock=super|\Mcd001.ps2\GAME\slot1=new|\Mcd001.ps2\GAME\slot2=only new'
     }
 
-    It 'finishes a folder memory card that an earlier run left half copied' {
+    It 'keeps both when the active folder card is only a part of the incoming one' {
         $dir = New-TestFolder
         New-TestFile "$dir\memcards\Mcd001.ps2\one" '1'
         New-TestFile "$dir\memcards\Mcd001.ps2\two" '2'
         New-TestFile "$dir\saves\Mcd001.ps2\one" '1'
         Join-SaveFolder "$dir\memcards" "$dir\saves"
-        Get-Files "$dir\saves" | Should Be '\Mcd001.ps2\one=1|\Mcd001.ps2\two=2'
+        Get-Files "$dir\saves\Mcd001.ps2" | Should Be '\one=1'
+        $incoming = @([IO.Directory]::GetDirectories("$dir\saves", 'incoming-*'))
+        Get-Files $incoming[0] | Should Be '\Mcd001.ps2\one=1|\Mcd001.ps2\two=2'
+    }
+
+    It 'returns the incoming folder' {
+        $dir = New-TestFolder
+        New-TestFile "$dir\memcards\Mcd001.ps2" 'new'
+        New-TestFile "$dir\saves\Mcd001.ps2" 'old'
+        $incoming = Join-SaveFolder "$dir\memcards" "$dir\saves"
+        Get-Files $incoming | Should Be '\Mcd001.ps2=new'
     }
 
     It 'changes nothing when the junction is already right, and gives the same files when run twice' {
@@ -214,7 +224,9 @@ Describe 'Saves during setup' {
         New-TestFile "$dir\saves\pcsx2\saves\Mcd001.ps2" 'kept'
         (Invoke-Setup $request).ok | Should Be $true
         $before = Get-Files "$dir\saves"
-        (Invoke-Setup $request).ok | Should Be $true
+        $again = Invoke-Setup $request
+        $again.ok | Should Be $true
+        Get-Files $again.incoming | Should Be '\Mcd001.ps2=theirs'
         Get-Files "$dir\saves" | Should Be $before
         $before | Should Match 'incoming-[\d-]+\\Mcd001\.ps2=theirs'
     }
@@ -300,6 +312,119 @@ Describe 'Saves during setup' {
         Get-Files "$($result.backup)\inis" | Should Be '\PCSX2.ini=x = 1'
         Get-Files $request.currentDirectory | Should Be $before
         Get-Files "$dir\saves" | Should Be ''
+    }
+}
+
+Describe 'Reported conflicts' {
+    AfterAll { Remove-TestFolder $script:testRoot }
+
+    It 'names the memcards folder when both conflict, else the one that does, else null' {
+        foreach ($case in 'both', 'states', 'none') {
+            $dir = New-TestFolder
+            $request = New-UpdateRequest $dir ''
+            New-TestFile "$($request.currentDirectory)\memcards\Mcd001.ps2" 'new card'
+            New-TestFile "$($request.currentDirectory)\sstates\a.p2s" 'new state'
+            if ($case -eq 'both') { New-TestFile "$dir\saves\pcsx2\saves\Mcd001.ps2" 'old card' }
+            if ($case -ne 'none') { New-TestFile "$dir\saves\pcsx2\states\a.p2s" 'old state' }
+            $result = Invoke-Setup $request
+            $result.ok | Should Be $true
+            if ($case -eq 'both') { Get-Files $result.incoming | Should Be '\Mcd001.ps2=new card' }
+            elseif ($case -eq 'states') { Get-Files $result.incoming | Should Be '\a.p2s=new state' }
+            else { $result.incoming | Should Be $null }
+        }
+    }
+}
+
+Describe 'A run that was killed' {
+    AfterAll { Remove-TestFolder $script:testRoot }
+
+    # Runs the real copy in a child process that kills itself halfway through the file with the given ending.
+    function Invoke-KilledCopy([string]$Source, [string]$SaveFolder, [string]$Ending) {
+        $code = @"
+. '$script:repository\prototype\Invoke-Engine.ps1'
+`$real = `${function:Copy-VerifiedFile}
+function Copy-VerifiedFile([string]`$Source, [string]`$Target) {
+    if (-not `$Source.EndsWith('$Ending')) { & `$real `$Source `$Target; return }
+    [void][IO.Directory]::CreateDirectory([IO.Path]::GetDirectoryName(`$Target))
+    [IO.File]::WriteAllText(`$Target, 'trunc')
+    [Diagnostics.Process]::GetCurrentProcess().Kill()
+}
+Copy-SaveFolder '$Source' '$SaveFolder'
+"@
+        $encoded = [Convert]::ToBase64String([Text.Encoding]::Unicode.GetBytes($code))
+        & powershell.exe -NoProfile -NonInteractive -ExecutionPolicy Bypass -EncodedCommand $encoded | Out-Null
+        $LASTEXITCODE | Should Not Be 0
+    }
+
+    function New-KillCase {
+        $dir = New-TestFolder
+        $request = New-UpdateRequest $dir ''
+        foreach ($name in 'a', 'b', 'c') { New-TestFile "$($request.currentDirectory)\memcards\Mcd001.ps2\$name" "full $name" }
+        return $request
+    }
+    $whole = '\Mcd001.ps2\a=full a|\Mcd001.ps2\b=full b|\Mcd001.ps2\c=full c'
+
+    It 'never shows a half copied folder card, and the next run is complete' {
+        $request = New-KillCase
+        $saves = "$($request.engineRoot)\saves\pcsx2\saves"
+        Invoke-KilledCopy "$($request.currentDirectory)\memcards" $saves '\b'
+        Get-Files $saves | Should Match '^\\\.retro-engine-copy-[0-9a-f]{8}\\a=full a\|\\\.retro-engine-copy-[0-9a-f]{8}\\b=trunc$'
+        $result = Invoke-Setup $request
+        $result.ok | Should Be $true
+        $result.incoming | Should Be $null
+        Get-Files $saves | Should Be $whole
+        Get-Files "$($request.currentDirectory)\memcards" | Should Be $whole
+    }
+
+    It 'does the same for a single file and for a card on its way to incoming' {
+        $dir = New-TestFolder
+        New-TestFile "$dir\from\Mcd001.ps2" 'new'
+        Invoke-KilledCopy "$dir\from" "$dir\saves" 'Mcd001.ps2'
+        Get-Files "$dir\saves" | Should Match '^\\\.retro-engine-copy-[0-9a-f]{8}=trunc$'
+        $null = Copy-SaveFolder "$dir\from" "$dir\saves"
+        Get-Files "$dir\saves" | Should Be '\Mcd001.ps2=new'
+
+        $request = New-KillCase
+        $saves = "$($request.engineRoot)\saves\pcsx2\saves"
+        New-TestFile "$saves\Mcd001.ps2\a" 'active'
+        Invoke-KilledCopy "$($request.currentDirectory)\memcards" $saves '\b'
+        @([IO.Directory]::GetDirectories($saves, 'incoming-*')).Count | Should Be 0
+        $result = Invoke-Setup $request
+        $result.ok | Should Be $true
+        Get-Files "$saves\Mcd001.ps2" | Should Be '\a=active'
+        Get-Files $result.incoming | Should Be $whole
+        @([IO.Directory]::GetFileSystemEntries($saves)).Count | Should Be 2
+    }
+
+    It 'is not stopped by a leftover that cannot be removed' {
+        $request = New-KillCase
+        $saves = "$($request.engineRoot)\saves\pcsx2\saves"
+        New-TestFile "$saves\.retro-engine-copy-0123abcd\a" 'part'
+        $lock = [IO.File]::Open("$saves\.retro-engine-copy-0123abcd\a", 'Open', 'Read', 'None')
+        try { $result = Invoke-Setup $request } finally { $lock.Dispose() }
+        $result.ok | Should Be $true
+        $result.incoming | Should Be $null
+        Get-Files "$saves\Mcd001.ps2" | Should Be $whole.Replace('\Mcd001.ps2', '')
+    }
+
+    It 'never deletes through a link that has the name of a leftover' {
+        $dir = New-TestFolder
+        [void][IO.Directory]::CreateDirectory("$dir\from")
+        New-TestFile "$dir\elsewhere\card" 'theirs'
+        New-TestJunction "$dir\saves\.retro-engine-copy-0123abcd" "$dir\elsewhere"
+        $null = Copy-SaveFolder "$dir\from" "$dir\saves"
+        Get-Files "$dir\elsewhere" | Should Be '\card=theirs'
+    }
+
+    It 'removes only names that are exactly its own' {
+        $dir = New-TestFolder
+        [void][IO.Directory]::CreateDirectory("$dir\from")
+        $names = '.retro-engine-copy-0123abcg', '.retro-engine-copy-0123abcde', 'x.retro-engine-copy-0123abcd', '.retro-engine-copy-0123abcd.ps2', 'b.0123abcd.tmp'
+        foreach ($name in $names) { New-TestFile "$dir\saves\$name" 'theirs' }
+        New-TestFile "$dir\saves\.retro-engine-copy-0123abcd" 'ours'
+        $null = Copy-SaveFolder "$dir\from" "$dir\saves"
+        @([IO.Directory]::GetFiles("$dir\saves")).Count | Should Be $names.Count
+        [IO.File]::Exists("$dir\saves\.retro-engine-copy-0123abcd") | Should Be $false
     }
 }
 

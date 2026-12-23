@@ -185,7 +185,7 @@ Describe 'PCSX2 setup over a current install' {
             '[EmuCore]', 'SaveStateOnShutdown = false', 'EnableCheats = true',
             '[EmuCore/GS]', 'upscale_multiplier = 5',
             '[Hotkeys]', 'TogglePause = SDL-0/Back & SDL-0/FaceNorth',
-            'LoadStateFromSlot = SDL-0/Back & SDL-0/LeftShoulder', 'SaveStateToSlot = Keyboard/F1', 'SaveStateToSlot = SDL-0/Back & SDL-0/RightShoulder',
+            'LoadStateFromSlot = Keyboard/F3', 'LoadStateFromSlot = SDL-0/Back & SDL-0/LeftShoulder', 'SaveStateToSlot = Keyboard/F1', 'SaveStateToSlot = SDL-0/Back & SDL-0/RightShoulder',
             'ShutdownVM = SDL-0/Back & SDL-0/Start',
             '[Pad3]', 'Cross = SDL-12/FaceSouth', 'Circle = XInput-0/B', 'L3 = SDL-0/LeftStick', 'Up = SDL-0/-LeftY',
             '[Unknown]', 'strange', 'a = 1', 'a = 2',
@@ -197,9 +197,9 @@ Describe 'PCSX2 setup over a current install' {
         $ours = 'Q:\Emulation\roms\ps2'
         $cases = @(
             @("RecursivePaths = D:\mine`r`nRecursivePaths = E:\more", "D:\mine|E:\more|$ours"),
-            @("RecursivePaths = D:\mine`r`nRecursivePaths = C:\Emulation\roms\ps2`r`nRecursivePaths = E:\more", "D:\mine|E:\more|$ours"),
+            @("RecursivePaths = D:\mine`r`nRecursivePaths = C:\Emulation\roms\ps2`r`nRecursivePaths = E:\more", "D:\mine|C:\Emulation\roms\ps2|E:\more|$ours"),
             @("RecursivePaths = q:\emulation\roms\ps2\`r`nRecursivePaths = D:\mine", "q:\emulation\roms\ps2\|D:\mine"),
-            @("RecursivePaths = C:\Emulation\roms\ps2`r`nRecursivePaths = $ours", $ours),
+            @("RecursivePaths = C:\Emulation\roms\ps2`r`nRecursivePaths = $ours", "C:\Emulation\roms\ps2|$ours"),
             @("RecursivePaths = C:\Emulation2\ps2", "C:\Emulation2\ps2|$ours"))
         foreach ($case in $cases) {
             $request = New-UpdateRequest (New-TestFolder) "[GameList]`r`n$($case[0])`r`n"
@@ -245,6 +245,97 @@ Describe 'PCSX2 setup over a current install' {
     }
 }
 
+Describe 'Other data of the current install' {
+    AfterAll { Remove-TestFolder $script:testRoot }
+    $names = 'gamesettings', 'inputprofiles', 'cheats', 'patches', 'textures', 'covers', 'snaps', 'videos'
+
+    It 'carries every folder over, the user file winning, and backs up the small ones' {
+        $dir = New-TestFolder $script:oddName
+        $request = New-UpdateRequest $dir 'mine'
+        $current = $request.currentDirectory
+        $package = $request.packageDirectory
+        foreach ($name in $names) { New-TestFile "$current\$name\sub [1]\file" "user $name" }
+        [IO.File]::SetAttributes("$current\cheats\sub [1]\file", 'ReadOnly')
+        New-TestFile "$package\patches\sub [1]\file" 'packaged, and longer'
+        New-TestFile "$package\patches\new" 'packaged'
+        New-TestFile "$package\covers" 'a file in the way'
+        New-TestFile "$package\snaps\sub [1]\file\x" 'a folder in the way'
+        $before = Get-Files $current
+        $result = Invoke-Setup $request
+        $result.ok | Should Be $true
+        foreach ($name in $names) { Get-Text "$package\$name\sub [1]\file" | Should Be "user $name" }
+        Get-Text "$package\patches\new" | Should Be 'packaged'
+        Get-Files $current | Should Be $before
+        Get-Files $result.backup | Should Be '\gamesettings\sub [1]\file=user gamesettings|\inis\PCSX2.ini=mine|\inputprofiles\sub [1]\file=user inputprofiles'
+    }
+
+    It 'recreates links and does not copy through them' {
+        $dir = New-TestFolder
+        $request = New-UpdateRequest $dir ''
+        New-TestFile "$dir\big\file" 'pack'
+        New-TestJunction "$($request.currentDirectory)\textures" "$dir\big"
+        New-TestJunction "$($request.currentDirectory)\covers\linked" "$dir\big"
+        New-TestJunction "$($request.currentDirectory)\gamesettings" "$dir\big"
+        New-TestFile "$($request.packageDirectory)\textures\packaged" 'x'
+        (Invoke-Setup $request).ok | Should Be $true
+        foreach ($name in 'textures', 'covers\linked', 'gamesettings') { Get-TestTarget "$($request.packageDirectory)\$name" | Should Be "$dir\big" }
+        Get-Files "$dir\big" | Should Be '\file=pack'
+        # Again into the same staging folder, where the user now has a real folder: the old link must not be written through.
+        [IO.Directory]::Delete("$($request.currentDirectory)\textures", $false)
+        New-TestFile "$($request.currentDirectory)\textures\file" 'own'
+        (Invoke-Setup $request).ok | Should Be $true
+        Get-Files "$dir\big" | Should Be '\file=pack'
+        Get-Files "$($request.packageDirectory)\textures" | Should Be '\file=own'
+    }
+
+    It 'also copies what a link inside the install leads to' {
+        $dir = New-TestFolder
+        $request = New-UpdateRequest $dir ''
+        New-TestFile "$($request.currentDirectory)\data\pack\file" 'pack'
+        New-TestJunction "$($request.currentDirectory)\textures" "$($request.currentDirectory)\data\pack"
+        (Invoke-Setup $request).ok | Should Be $true
+        Get-Files "$($request.packageDirectory)\data" | Should Be '\pack\file=pack'
+        Get-TestTarget "$($request.packageDirectory)\textures" | Should Be "$($request.currentDirectory)\data\pack"
+    }
+
+    It 'follows the ini to another folder inside the install and leaves one outside alone' {
+        $dir = New-TestFolder
+        $request = New-UpdateRequest $dir "[Folders]`r`nTextures = my\packs`r`nInputProfiles = pads`r`nCheats = $dir\outside"
+        New-TestFile "$($request.currentDirectory)\my\packs\file" 'pack'
+        New-TestFile "$($request.currentDirectory)\pads\one.ini" 'pad'
+        New-TestFile "$dir\outside\cheat" 'theirs'
+        $result = Invoke-Setup $request
+        $result.ok | Should Be $true
+        $package = $request.packageDirectory
+        Assert-Ini "$package\inis\PCSX2.ini" 'Folders' 'Textures' 'my\packs'
+        Assert-Ini "$package\inis\PCSX2.ini" 'Folders' 'Cheats' "$dir\outside"
+        Get-Text "$package\my\packs\file" | Should Be 'pack'
+        Get-Text "$package\pads\one.ini" | Should Be 'pad'
+        Get-Text "$($result.backup)\pads\one.ini" | Should Be 'pad'
+        [IO.Directory]::Exists("$package\cheats") | Should Be $false
+    }
+
+    It 'never edits a settings folder that is a link' {
+        $dir = New-TestFolder
+        $request = New-SetupRequest $dir
+        $request.currentDirectory = "$dir\Emulators\pcsx2"
+        New-TestFile "$dir\cloud\PCSX2.ini" "[Folders]`r`nInputProfiles = inis"
+        New-TestJunction "$($request.currentDirectory)\inis" "$dir\cloud"
+        (Invoke-Setup $request).ok | Should Be $true
+        Get-Files "$dir\cloud" | Should Be "\PCSX2.ini=[Folders]`r`nInputProfiles = inis"
+        Assert-Ini "$($request.packageDirectory)\inis\PCSX2.ini" 'UI' 'SettingsVersion' '1'
+    }
+
+    It 'gives SettingsFailed when a file cannot be copied' {
+        $request = New-UpdateRequest (New-TestFolder) ''
+        New-TestFile "$($request.currentDirectory)\videos\file" 'x'
+        $lock = [IO.File]::Open("$($request.currentDirectory)\videos\file", 'Open', 'Read', 'None')
+        try { $result = Invoke-Setup $request } finally { $lock.Dispose() }
+        $result.error | Should Be 'SettingsFailed'
+        [IO.Directory]::Exists("$($request.engineRoot)\saves") | Should Be $false
+    }
+}
+
 Describe 'Engine in a folder with an odd name' {
     AfterAll { Remove-TestFolder $script:testRoot }
 
@@ -274,7 +365,10 @@ Describe 'Progress of a setup' {
     It 'reports the steps in order with rising percent' {
         $script:steps = @()
         Mock Write-EngineProgress { $script:steps += [pscustomobject]@{ Step = $Step; Percent = $Percent } }
-        (Invoke-Setup (New-SetupRequest (New-TestFolder))).ok | Should Be $true
+        $request = New-UpdateRequest (New-TestFolder) ''
+        foreach ($number in 1..10) { New-TestFile "$($request.currentDirectory)\textures\$number" 'data' }
+        (Invoke-Setup $request).ok | Should Be $true
+        @($script:steps | Where-Object { $_.Step -eq 'settings' }).Count | Should Be 11
         (@($script:steps | ForEach-Object { $_.Step } | Select-Object -Unique) -join ',') | Should Be 'backup,settings,saves,done'
         $percents = @($script:steps | ForEach-Object { $_.Percent })
         ($percents -join ',') | Should Be (@($percents | Sort-Object -Unique) -join ',')

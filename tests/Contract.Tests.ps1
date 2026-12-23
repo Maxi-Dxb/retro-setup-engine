@@ -216,12 +216,13 @@ Describe 'Result and progress files' {
         @(Get-ChildItem -LiteralPath $dir -File).Count | Should Be 2
     }
 
-    It 'has exactly the four result fields' {
+    It 'has exactly the five result fields' {
         $case = Invoke-Case
         $names = @($case.Result.PSObject.Properties | ForEach-Object { $_.Name }) -join ','
-        $names | Should Be 'ok,executable,backup,error'
+        $names | Should Be 'ok,executable,backup,incoming,error'
         $case.Result.executable | Should Be $null
         $case.Result.backup | Should Be $null
+        $case.Result.incoming | Should Be $null
     }
 
     It 'exits 0 only for an ok result and keeps non-ASCII text' {

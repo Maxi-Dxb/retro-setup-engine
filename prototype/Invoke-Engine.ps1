@@ -90,8 +90,8 @@ function Write-EngineProgress([string]$Path, [string]$Step, [int]$Percent) {
 
 # Error codes: BadRequest, Elevated, BackupFailed, SettingsFailed, SavesFailed.
 function New-EngineResult {
-    param([bool]$Ok = $false, $Executable = $null, $Backup = $null, $ErrorCode = $null)
-    return [ordered]@{ ok = $Ok; executable = $Executable; backup = $Backup; error = $ErrorCode }
+    param([bool]$Ok = $false, $Executable = $null, $Backup = $null, $Incoming = $null, $ErrorCode = $null)
+    return [ordered]@{ ok = $Ok; executable = $Executable; backup = $Backup; incoming = $Incoming; error = $ErrorCode }
 }
 
 function Invoke-Setup($Data) {
