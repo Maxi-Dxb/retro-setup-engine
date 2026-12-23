@@ -20,15 +20,28 @@ Made on 2026-12-24:
 1. Removed everything except `LICENSE`, `.gitignore`, `functions/EmuScripts/emuDeckPCSX2QT.ps1` and
    `configs/PCSX2/`. This takes out the installers, updaters, the other emulators and their settings,
    the other functions, the bundled tools, store data, images and the upstream `readme.md`.
-2. In `emuDeckPCSX2QT.ps1`, removed the functions that install PCSX2 and its runtime, add it to Steam and
-   write the RetroAchievements login, and the call to the last one.
-3. In the same file, the settings are now copied from this repository's `configs/PCSX2/`
-   instead of from EmuDeck's folder in the user's application data.
-4. Added `prototype/Invoke-Engine.ps1`, the entry script.
-5. Added `tests/` (Pester 3.4) and this README.
+2. Rewrote `emuDeckPCSX2QT.ps1`. Kept from EmuDeck: the scale for each resolution, the bios and games
+   folders, and the two save links. Removed: installing PCSX2 and its runtime, adding it to Steam, the
+   RetroAchievements functions, uninstalling, and the functions that did nothing.
+3. The settings start from this repository's `configs/PCSX2/`, or from the user's own `inis` folder when
+   there is a current install. In the second case only the values the launcher needs are changed.
+4. Settings that differ from EmuDeck's: the controller's face buttons use PCSX2's new names
+   (`FaceSouth` and so on), the `ResetVM` shortcut is removed, `SetupWizardIncomplete = false` is added.
+5. Added `prototype/SafeFiles.ps1`: the settings backup, the save links and the ini edits.
+6. Added `prototype/Invoke-Engine.ps1`, the entry script.
+7. Added `tests/` (Pester 3.4) and this README.
 
-The PCSX2 setup itself is not connected to the entry script yet: a valid `setup` request
-answers `SettingsFailed` and changes nothing.
+## What setup does
+
+1. **Backup:** copies `inis` of the current install to `<engineRoot>\Backups\pcsx2-<yyyyMMdd-HHmmss>\inis`.
+2. **Settings:** writes `inis\PCSX2.ini` and `portable.ini` in `packageDirectory`.
+3. **Saves:** makes `memcards` and `sstates` in `packageDirectory` junctions to
+   `<engineRoot>\saves\pcsx2\saves` and `...\states`. Real folders in the current install are copied there
+   first and stay as they are.
+
+A saved game is never overwritten. When the save folder holds a different card with the same name,
+that one stays and the other goes to `incoming-<yyyyMMdd-HHmmss>` in the save folder.
+A folder memory card counts as one card.
 
 ## Use
 
@@ -54,10 +67,12 @@ Request (UTF-8 JSON, all fields required):
 ```
 
 - Paths are full paths on a drive letter, without `..`. `packageDirectory` must exist.
-  `currentDirectory` is `null` when there is no earlier setup.
+  `currentDirectory` is `null` when there is no earlier setup. The two may not contain each other,
+  and neither may contain `engineRoot`.
 - `resolution` is `720P`, `1080P`, `1440P` or `4K`.
 - Progress file, replaced whole: `{"step":"backup|settings|saves|done","percent":0-100}`
 - Result file: `{"ok":true,"executable":"pcsx2-qt.exe","backup":null,"error":null}`
+  `backup` is the `pcsx2-<yyyyMMdd-HHmmss>` folder, also when a later step fails, or `null` without one.
 - Error codes: `BadRequest`, `Elevated`, `BackupFailed`, `SettingsFailed`, `SavesFailed`.
 - Exit code 0 only when `ok` is true. Without a usable `resultPath` nothing is written.
 - The engine refuses to run elevated.

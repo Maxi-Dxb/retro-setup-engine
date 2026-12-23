@@ -1,99 +1,166 @@
-$PCSX2QT_configFile="$emusPath\PCSX2-Qt\inis\PCSX2.ini"
+# EmuDeck's PCSX2 setup, cut down and changed for Prototype on 2026-12-24 (see README.md).
+# License: GPL-3.0 (see LICENSE). Needs prototype/SafeFiles.ps1 and prototype/Invoke-Engine.ps1.
 
-function PCSX2QT_init(){
-	setMSG "PCSX2 - Configuration"
-	$destination="$emusPath\PCSX2-Qt"
-	New-Item "$emusPath\PCSX2-Qt\portable.ini" -ErrorAction SilentlyContinue
+$script:PCSX2QT_settings = "$PSScriptRoot\..\..\configs\PCSX2\inis"
 
-	copyFromTo "$PSScriptRoot\..\..\configs\PCSX2" $destination
-
-	PCSX2QT_setEmulationFolder
-	PCSX2QT_setupSaves
-	PCSX2QT_setResolution $pcsx2Resolution
-
+# EmuDeck's scale for each output resolution.
+function PCSX2QT_setResolution([string]$File, [string]$Resolution) {
+	switch ($Resolution) {
+		'720P' { $multiplier = 2 }
+		'1080P' { $multiplier = 3 }
+		'1440P' { $multiplier = 4 }
+		'4K' { $multiplier = 6 }
+		default { throw "Unknown resolution $Resolution" }
+	}
+	Set-IniValue $File 'EmuCore/GS' 'upscale_multiplier' $multiplier
 }
-function PCSX2QT_update(){
-	Write-Outpute-Output "NYI"
-}
-function PCSX2QT_setEmulationFolder(){
-	sedFile $PCSX2QT_configFile "C:\Emulation" "$emulationPath"
-}
-function PCSX2QT_setupSaves(){
-	#Saves
-	setMSG "PCSX2 - Saves Links"
-	#memcards
-	$simLinkPath = "$emusPath\PCSX2-Qt\memcards"
-	$emuSavePath = "$emulationPath\saves\pcsx2\saves"
-	createSaveLink $simLinkPath $emuSavePath
 
-	#States
-	$simLinkPath = "$emusPath\PCSX2-Qt\sstates"
-	$emuSavePath = "$emulationPath\saves\pcsx2\states"
-	createSaveLink $simLinkPath $emuSavePath
-	#cloud_sync_save_hash "$savesPath\pcsx2"
+# Points PCSX2 at the shared bios folder and the games, and keeps the user's other game folders.
+function PCSX2QT_setEmulationFolder([string]$File, [string]$Bios, [string]$Games) {
+	Set-IniValue $File 'Folders' 'Bios' $Bios
+
+	$default = 'C:\Emulation\roms\ps2'
+	$folders = @(Get-IniValues $File 'GameList' 'RecursivePaths')
+	$present = @($folders | Where-Object { $_.Replace('/', '\').TrimEnd('\') -eq $Games }).Count -gt 0
+	if (-not $present) { Add-IniValue $File 'GameList' 'RecursivePaths' $Games }
+	if ($Games -ne $default) { Remove-IniValue $File 'GameList' 'RecursivePaths' $default }
 }
-function PCSX2QT_setResolution($resolution){
-	switch ( $resolution )
-	{
-		"720P" { $multiplier = 2 }
-		"1080P" { $multiplier = 3    }
-		"1440P" { $multiplier = 4   }
-		"4K" { $multiplier = 6 }
-		default { $multiplier = 2 }
+
+# SDL's old names for the face buttons. PCSX2 now goes by position, which is the same on every controller.
+function PCSX2QT_renameButtons([string]$File) {
+	$names = @{ A = 'FaceSouth'; B = 'FaceEast'; X = 'FaceWest'; Y = 'FaceNorth' }
+	$lines = Read-IniLines $File
+	foreach ($entry in @(ConvertFrom-IniLines $lines | Where-Object { $_.Key })) {
+		$line = $lines[$entry.Index]
+		$start = $line.IndexOf('=') + 1
+		$value = [regex]::Replace($line.Substring($start), '(?<!\w)(SDL-\d+/)([ABXY])(?!\w)', {
+				param($match)
+				$match.Groups[1].Value + $names[$match.Groups[2].Value]
+			})
+		$lines[$entry.Index] = $line.Substring(0, $start) + $value
+	}
+	Write-IniLines $File $lines
+}
+
+function PCSX2QT_setHotkeys([string]$File) {
+	$hotkeys = [ordered]@{
+		ShutdownVM        = 'SDL-0/Back & SDL-0/Start'
+		SaveStateToSlot   = 'SDL-0/Back & SDL-0/RightShoulder'
+		LoadStateFromSlot = 'SDL-0/Back & SDL-0/LeftShoulder'
+	}
+	foreach ($name in $hotkeys.Keys) {
+		# A hotkey may have several lines, and all of them work.
+		if (@(Get-IniValues $File 'Hotkeys' $name) -notcontains $hotkeys[$name]) { Set-IniValue $File 'Hotkeys' $name $hotkeys[$name] }
+	}
+	# Back + B restarted the game without asking.
+	Remove-IniValue $File 'Hotkeys' 'ResetVM'
+}
+
+# The folder a [Folders] value means, worked out as PCSX2 does it.
+function PCSX2QT_getFolder([string]$File, [string]$Key, [string]$Default, [string]$Root) {
+	$value = [string]@(Get-IniValues $File 'Folders' $Key)[0]
+	if (-not $value) { $value = $Default }
+	if ($value -notmatch '^([A-Za-z]:[\\/]|[\\/]{2})') { $value = "$Root\$value" }
+	return Get-FullPath $value
+}
+
+# The two save folders: ini key, name in the PCSX2 folder, name in the shared saves.
+function PCSX2QT_getSaveFolders {
+	[pscustomobject]@{ Key = 'MemoryCards'; Name = 'memcards'; Shared = 'saves' }
+	[pscustomobject]@{ Key = 'Savestates'; Name = 'sstates'; Shared = 'states' }
+}
+
+function PCSX2QT_setSettings($Request) {
+	$package = Get-FullPath $Request.packageDirectory
+	$file = "$package\inis\PCSX2.ini"
+	if (-not [IO.File]::Exists("$package\pcsx2-qt.exe")) { throw 'pcsx2-qt.exe is missing' }
+	if (-not [IO.File]::Exists("$package\portable.ini")) { [IO.File]::WriteAllText("$package\portable.ini", '') }
+
+	if ($Request.currentDirectory -and [IO.File]::Exists("$($Request.currentDirectory)\inis\PCSX2.ini")) {
+		$current = Get-FullPath $Request.currentDirectory
+		Copy-SettingsFolder "$current\inis" "$package\inis"
+		# The links are at the default names. A folder of the user's outside the install stays in use.
+		foreach ($folder in PCSX2QT_getSaveFolders) {
+			$used = PCSX2QT_getFolder $file $folder.Key $folder.Name $current
+			if ((Test-PathInside $used $current) -or (Test-PathInside $used $package)) { Set-IniValue $file 'Folders' $folder.Key $folder.Name }
+		}
+	}
+	else {
+		Copy-SettingsFolder $script:PCSX2QT_settings "$package\inis"
+		PCSX2QT_setResolution $file $Request.resolution
 	}
 
-	setConfig "upscale_multiplier" $multiplier "$PCSX2QT_configFile"
+	PCSX2QT_setEmulationFolder $file "$(Get-FullPath $Request.engineRoot)\bios" "$(Get-FullPath $Request.gamesRoot)\roms\ps2"
+	# Another version number makes PCSX2 ask to reset everything.
+	Set-IniValue $file 'UI' 'SettingsVersion' '1'
+	Set-IniValue $file 'UI' 'SetupWizardIncomplete' 'false'
+	Set-IniValue $file 'UI' 'StartFullscreen' 'true'
+	Set-IniValue $file 'UI' 'ConfirmShutdown' 'false'
+	Set-IniValue $file 'EmuCore' 'SaveStateOnShutdown' 'false'
+	PCSX2QT_renameButtons $file
+	PCSX2QT_setHotkeys $file
 }
-function PCSX2QT_setupStorage(){
-	Write-Output "NYI"
-}
-function PCSX2QT_wipe(){
-	Write-Output "NYI"
-}
-function PCSX2QT_uninstall(){
-	Remove-Item -path "$emusPath\PCSX2-Qt" -recurse -force
-	if($?){
-		Write-Output "true"
+
+# The real folders of the current install that hold saves, the one in use first. The caller deletes that
+# install later, so a folder the user picked inside it counts too.
+function PCSX2QT_getCurrentSaves($Request, $Folder) {
+	if (-not $Request.currentDirectory) { return }
+	$current = Get-FullPath $Request.currentDirectory
+	$paths = @("$current\$($Folder.Name)")
+	if ([IO.File]::Exists("$current\inis\PCSX2.ini")) {
+		$used = PCSX2QT_getFolder "$current\inis\PCSX2.ini" $Folder.Key $Folder.Name $current
+		if ($used -eq $current) { throw "$($Folder.Key) is the PCSX2 folder itself" }
+		if ((Test-PathInside $used $current) -and $used -ne $paths[0]) { $paths = @($used) + $paths }
 	}
-}
-function PCSX2QT_migrate(){
-	Write-Output "NYI"
-}
-function PCSX2QT_setABXYstyle(){
-	Write-Output "NYI"
-}
-function PCSX2QT_wideScreenOn(){
-	Write-Output "NYI"
-}
-function PCSX2QT_wideScreenOff(){
-	Write-Output "NYI"
-}
-function PCSX2QT_bezelOn(){
-	Write-Output "NYI"
-}
-function PCSX2QT_bezelOff(){
-	Write-Output "NYI"
-}
-function PCSX2QT_finalize(){
-	Write-Output "NYI"
-}
-function PCSX2QT_IsInstalled(){
-	if(Test-Path -Path "$emusPath\PCSX2-Qt\pcsx2-qtx64.exe"){
-		Write-Output "true"
-	}else{
-		Write-Output "false"
-	}
-}
-function PCSX2QT_resetConfig(){
-	PCSX2QT_init
-	if($?){
-		Write-Output "true"
+	foreach ($path in $paths) {
+		if (-not [IO.Directory]::Exists($path)) { continue }
+		# A link needs no copy, unless it leads back into the install.
+		if (Test-FolderLink $path) {
+			$path = Get-LinkTarget $path
+			if (-not (Test-PathInside $path $current) -or -not [IO.Directory]::Exists($path)) { continue }
+		}
+		$path
 	}
 }
 
-function PCSX2QT_retroAchievementsHardCoreOn(){
-	setConfig 'ChallengeMode' 'true' "$PCSX2QT_configFile"
+function PCSX2QT_setupSaves($Request) {
+	$package = Get-FullPath $Request.packageDirectory
+	$jobs = @(foreach ($folder in PCSX2QT_getSaveFolders) {
+			[pscustomobject]@{
+				Link   = "$package\$($folder.Name)"
+				Shared = "$(Get-FullPath $Request.engineRoot)\saves\pcsx2\$($folder.Shared)"
+				From   = @(PCSX2QT_getCurrentSaves $Request $folder)
+			}
+		})
+	foreach ($job in $jobs) { Assert-Junction $job.Link $job.Shared }
+	# The current install stays complete, because the caller may still go back to it.
+	foreach ($job in $jobs) { foreach ($source in $job.From) { $null = Copy-SaveFolder $source $job.Shared } }
+	Write-EngineProgress $Request.progressPath 'saves' 80
+	foreach ($job in $jobs) { Join-SaveFolder $job.Link $job.Shared }
 }
-function PCSX2QT_retroAchievementsHardCoreOff(){
-	setConfig 'ChallengeMode' 'false' "$PCSX2QT_configFile"
+
+# Sets up the PCSX2 in packageDirectory. Returns the result object and nothing else.
+function Invoke-Pcsx2Setup($Request) {
+	$ErrorActionPreference = 'Stop'
+	$backup = $null
+	$failure = 'BackupFailed'
+	try {
+		Write-EngineProgress $Request.progressPath 'backup' 10
+		$backup = Backup-Settings $Request.currentDirectory "$(Get-FullPath $Request.engineRoot)\Backups"
+
+		$failure = 'SettingsFailed'
+		Write-EngineProgress $Request.progressPath 'settings' 30
+		$null = PCSX2QT_setSettings $Request
+
+		$failure = 'SavesFailed'
+		Write-EngineProgress $Request.progressPath 'saves' 60
+		$null = PCSX2QT_setupSaves $Request
+
+		Write-EngineProgress $Request.progressPath 'done' 100
+		return New-EngineResult -Ok $true -Executable 'pcsx2-qt.exe' -Backup $backup
+	}
+	catch {
+		[Console]::Error.WriteLine("${failure}: $($_.Exception.Message)")
+		return New-EngineResult -Backup $backup -ErrorCode $failure
+	}
 }

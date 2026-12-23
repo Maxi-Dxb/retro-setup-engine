@@ -4,6 +4,9 @@
 # Added for Prototype on 2026-12-24; not part of EmuDeck. License: GPL-3.0 (see LICENSE).
 param([string]$Request)
 
+. "$PSScriptRoot\SafeFiles.ps1"
+. "$PSScriptRoot\..\functions\EmuScripts\emuDeckPCSX2QT.ps1"
+
 function Test-Elevated {
     $identity = [Security.Principal.WindowsIdentity]::GetCurrent()
     $principal = New-Object Security.Principal.WindowsPrincipal $identity
@@ -25,6 +28,18 @@ function Read-Request([string]$Path) {
     return $null
 }
 
+# The caller deletes the current install after the swap, so neither the new one nor the saves may be in it.
+function Test-SeparateFolders($Data) {
+    try {
+        if (Test-PathInside $Data.engineRoot $Data.packageDirectory) { return $false }
+        if ($null -eq $Data.currentDirectory) { return $true }
+        return -not ((Test-PathInside $Data.engineRoot $Data.currentDirectory) -or
+            (Test-PathInside $Data.packageDirectory $Data.currentDirectory) -or
+            (Test-PathInside $Data.currentDirectory $Data.packageDirectory))
+    }
+    catch { return $false }
+}
+
 # resultPath is checked by the caller, because without it there is nowhere to report to.
 function Test-Request($Data) {
     $names = 'version', 'action', 'emulator', 'packageDirectory', 'currentDirectory', 'engineRoot', 'gamesRoot', 'resolution', 'progressPath'
@@ -32,13 +47,17 @@ function Test-Request($Data) {
         if ($null -eq $Data.PSObject.Properties[$name]) { return $false }
     }
     if ($Data.version -isnot [int] -or $Data.version -ne 1) { return $false }
+    # Comparing a list with -cne filters it, so check the type first.
+    foreach ($name in 'action', 'emulator', 'resolution') {
+        if ($Data.$name -isnot [string]) { return $false }
+    }
     if ($Data.action -cne 'setup' -or $Data.emulator -cne 'pcsx2') { return $false }
     if (@('720P', '1080P', '1440P', '4K') -cnotcontains $Data.resolution) { return $false }
     foreach ($name in 'packageDirectory', 'engineRoot', 'gamesRoot', 'progressPath') {
         if (-not (Test-DrivePath $Data.$name)) { return $false }
     }
     if ($null -ne $Data.currentDirectory -and -not (Test-DrivePath $Data.currentDirectory)) { return $false }
-    return [IO.Directory]::Exists($Data.packageDirectory)
+    return [IO.Directory]::Exists($Data.packageDirectory) -and (Test-SeparateFolders $Data)
 }
 
 # UTF-8 without a BOM, swapped in whole so a reader never sees half a file.
@@ -76,8 +95,7 @@ function New-EngineResult {
 }
 
 function Invoke-Setup($Data) {
-    # The PCSX2 setup itself is not written yet.
-    return New-EngineResult -ErrorCode 'SettingsFailed'
+    return Invoke-Pcsx2Setup $Data
 }
 
 # Returns the exit code. Nothing else may be written to the output stream.

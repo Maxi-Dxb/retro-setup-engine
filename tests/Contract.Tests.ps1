@@ -78,8 +78,10 @@ function Assert-BadRequest {
 
 Describe 'Request validation' {
     Mock Test-Elevated { $false }
+    # A valid request reaches setup, which these tests replace.
+    Mock Invoke-Setup { New-EngineResult -ErrorCode 'SettingsFailed' }
 
-    It 'accepts a valid setup request (setup itself is not written yet)' {
+    It 'accepts a valid setup request' {
         $case = Invoke-Case
         $case.Code | Should Not Be 0
         $case.Result.error | Should Be 'SettingsFailed'
@@ -137,6 +139,21 @@ Describe 'Request validation' {
         }
     }
 
+    It 'rejects a list where a text belongs' {
+        foreach ($field in 'action', 'emulator', 'resolution', 'packageDirectory', 'engineRoot') {
+            Assert-BadRequest (Invoke-Case { param($d) $d[$field] = @($d[$field]) })
+            Assert-BadRequest (Invoke-Case { param($d) $d[$field] = @() })
+        }
+    }
+
+    It 'rejects folders where the swap would delete the saves or the only install' {
+        Assert-BadRequest (Invoke-Case { param($d) $d.currentDirectory = $d.packageDirectory.ToUpper() + '\' })
+        Assert-BadRequest (Invoke-Case { param($d, $dir) $d.currentDirectory = $dir })
+        Assert-BadRequest (Invoke-Case { param($d) $d.currentDirectory = "$($d.packageDirectory)/old" })
+        Assert-BadRequest (Invoke-Case { param($d) $d.engineRoot = $d.packageDirectory })
+        Assert-BadRequest (Invoke-Case { param($d, $dir) $d.currentDirectory = "$dir\current"; $d.engineRoot = "$dir\current\data" })
+    }
+
     It 'rejects a packageDirectory that does not exist' {
         Assert-BadRequest (Invoke-Case { param($d, $dir) $d.packageDirectory = "$dir\nothing" })
     }
@@ -186,6 +203,7 @@ Describe 'Elevation' {
 
 Describe 'Result and progress files' {
     Mock Test-Elevated { $false }
+    Mock Invoke-Setup { New-EngineResult -ErrorCode 'SettingsFailed' }
 
     It 'writes UTF-8 JSON without a BOM and replaces an old result' {
         $dir = New-Sandbox
