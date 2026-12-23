@@ -1,2 +1,0 @@
-# EmuDeck-we
-Windows Edition

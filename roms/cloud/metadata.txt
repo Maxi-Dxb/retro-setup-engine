@@ -1,4 +1,0 @@
-collection: Cloud Services
-shortname: cloud
-extensions: sh
-launch: powershell -ExecutionPolicy Bypass -NoProfile -File   {file.path}

@@ -1,1 +1,0 @@
-powershell.exe -ExecutionPolicy Bypass -NoExit -File "%APPDATA%\EmuDeck\backend\tools\cloudSync\cloud_sync_force.ps1"
