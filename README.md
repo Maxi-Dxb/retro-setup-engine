@@ -30,7 +30,8 @@ Made on 2026-12-24:
    The Guide button no longer switches the analog sticks off, because launchers use it.
 5. Added `prototype/SafeFiles.ps1`: the settings backup, the save links and the ini edits.
 6. Added `prototype/Invoke-Engine.ps1`, the entry script.
-7. Added `tests/` (Pester 3.4) and this README.
+7. Added the `reset` action, which gives an install the shipped settings again.
+8. Added `tests/` (Pester 3.4) and this README.
 
 ## What setup does
 
@@ -46,6 +47,19 @@ A saved game is never overwritten. When the save folder holds a different card w
 that one stays and the other goes to `incoming-<yyyyMMdd-HHmmss>` in the save folder.
 A folder memory card counts as one card, and a card appears under its name only when all of it is copied.
 Until then it is `.retro-engine-copy-<8 hex digits>`; one left by a killed run is removed by the next.
+
+## What reset does
+
+It works in place on the PCSX2 in `currentDirectory`, without a new package.
+
+1. **Backup:** the same as in setup. When it fails, nothing is changed.
+2. **Settings:** builds a new `PCSX2.ini` beside the old one, as a first setup would write it, and then swaps it in.
+   Until the swap the old file stays as it is.
+
+The new file keeps from the old one: `[Folders]` except `Bios`, `[MemoryCards]`, `[Filenames]`, and the game folders
+in `[GameList]` (`RecursivePaths` and `Paths`). Damaged lines are left out, and without an old file nothing is kept.
+Everything else stays as it is: saves, links, `gamesettings`, `inputprofiles`, cheats and textures.
+A read-only or locked `PCSX2.ini` gives `SettingsFailed` and stays as it is, in most cases before a backup is made.
 
 ## Use
 
@@ -70,15 +84,20 @@ Request (UTF-8 JSON, all fields required):
 }
 ```
 
-- Paths are full paths on a drive letter, without `..`. `packageDirectory` must exist.
+- `action` is `setup` or `reset`.
+- Paths are full paths on a drive letter, without `..`.
+- For `setup`, `packageDirectory` must exist.
   `currentDirectory` is `null` when there is no earlier setup. The two may not contain each other,
   and neither may contain `engineRoot`.
+- For `reset`, `packageDirectory` must be `null`, and `currentDirectory` must be a folder in `engineRoot` that holds
+  `pcsx2-qt.exe`.
 - `resolution` is `720P`, `1080P`, `1440P` or `4K`.
-- Progress file, replaced whole: `{"step":"backup|settings|saves|done","percent":0-100}`
+- Progress file, replaced whole: `{"step":"backup|settings|saves|done","percent":0-100}`. `reset` has no `saves` step.
 - Result file: `{"ok":true,"executable":"pcsx2-qt.exe","backup":null,"incoming":null,"error":null}`
   `backup` is the `pcsx2-<yyyyMMdd-HHmmss>` folder, also when a later step fails, or `null` without one.
   `incoming` is the folder that holds saves which conflict with the active ones, from this run or stored
   by an earlier one, or `null`. When memory cards and states both conflict it is the memory cards' folder.
+  For `reset` it is always `null`.
   All five fields are always there.
 - Error codes: `BadRequest`, `Elevated`, `BackupFailed`, `SettingsFailed`, `SavesFailed`.
 - Exit code 0 only when `ok` is true. Without a usable `resultPath` nothing is written.

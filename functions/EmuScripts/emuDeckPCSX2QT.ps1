@@ -89,6 +89,19 @@ function PCSX2QT_getDataFolders($Request, [string[]]$Keys) {
 	}
 }
 
+# The values the launcher needs, whatever file they go into.
+function PCSX2QT_setNeededValues([string]$File, $Request, [bool]$Shipped) {
+	PCSX2QT_setEmulationFolder $File "$(Get-FullPath $Request.engineRoot)\bios" "$(Get-FullPath $Request.gamesRoot)\roms\ps2" $Shipped
+	# Another version number makes PCSX2 ask to reset everything.
+	Set-IniValue $File 'UI' 'SettingsVersion' '1'
+	Set-IniValue $File 'UI' 'SetupWizardIncomplete' 'false'
+	Set-IniValue $File 'UI' 'StartFullscreen' 'true'
+	Set-IniValue $File 'UI' 'ConfirmShutdown' 'false'
+	Set-IniValue $File 'EmuCore' 'SaveStateOnShutdown' 'false'
+	PCSX2QT_renameButtons $File
+	PCSX2QT_setHotkeys $File
+}
+
 function PCSX2QT_setSettings($Request) {
 	$package = Get-FullPath $Request.packageDirectory
 	$file = "$package\inis\PCSX2.ini"
@@ -115,15 +128,7 @@ function PCSX2QT_setSettings($Request) {
 		PCSX2QT_setResolution $file $Request.resolution
 	}
 
-	PCSX2QT_setEmulationFolder $file "$(Get-FullPath $Request.engineRoot)\bios" "$(Get-FullPath $Request.gamesRoot)\roms\ps2" $shipped
-	# Another version number makes PCSX2 ask to reset everything.
-	Set-IniValue $file 'UI' 'SettingsVersion' '1'
-	Set-IniValue $file 'UI' 'SetupWizardIncomplete' 'false'
-	Set-IniValue $file 'UI' 'StartFullscreen' 'true'
-	Set-IniValue $file 'UI' 'ConfirmShutdown' 'false'
-	Set-IniValue $file 'EmuCore' 'SaveStateOnShutdown' 'false'
-	PCSX2QT_renameButtons $file
-	PCSX2QT_setHotkeys $file
+	PCSX2QT_setNeededValues $file $Request $shipped
 }
 
 # The real folders of the current install that hold saves, the one in use first. The caller deletes that
@@ -205,5 +210,77 @@ function Invoke-Pcsx2Setup($Request) {
 	catch {
 		[Console]::Error.WriteLine("${failure}: $($_.Exception.Message)")
 		return New-EngineResult -Backup $backup -Incoming (PCSX2QT_firstConflict $conflicts) -ErrorCode $failure
+	}
+}
+
+# What a reset must not lose, or saves and games would seem to vanish: where the folders are, which card is in
+# which slot, the chosen BIOS and the user's game folders. The bios folder is the engine's.
+function PCSX2QT_keepUserPlaces([string]$Old, [string]$File) {
+	Copy-IniSection $Old $File 'Folders' 'Bios'
+	Copy-IniSection $Old $File 'MemoryCards'
+	Copy-IniSection $Old $File 'Filenames'
+	foreach ($key in 'RecursivePaths', 'Paths') {
+		foreach ($folder in @(Get-IniValues $Old 'GameList' $key)) {
+			$path = $folder.Replace('/', '\').TrimEnd('\')
+			if (-not $path -or $path -match '[\x00-\x1F\uFFFD]') { continue }
+			$present = @(Get-IniValues $File 'GameList' $key | Where-Object { $_.Replace('/', '\').TrimEnd('\') -eq $path }).Count -gt 0
+			if (-not $present) { Add-IniValue $File 'GameList' $key $folder }
+		}
+	}
+}
+
+# Builds the new PCSX2.ini beside the old one and swaps it in when it is finished.
+function PCSX2QT_resetSettings($Request, [string]$File) {
+	$new = "$File.retro-engine-new"
+	[void][IO.Directory]::CreateDirectory([IO.Path]::GetDirectoryName($File))
+	try {
+		# A killed run can leave one behind.
+		if ([IO.File]::Exists($new)) { [IO.File]::SetAttributes($new, 'Normal') }
+		[IO.File]::Copy("$script:PCSX2QT_settings\PCSX2.ini", $new, $true)
+		[IO.File]::SetAttributes($new, 'Normal')
+		PCSX2QT_setResolution $new $Request.resolution
+		PCSX2QT_setNeededValues $new $Request $true
+		if ([IO.File]::Exists($File)) { PCSX2QT_keepUserPlaces $File $new }
+		Move-OverFile $new $File
+	}
+	finally { if ([IO.File]::Exists($File)) { [IO.File]::Delete($new) } }
+}
+
+# The folders setup backs up. A damaged ini can name an impossible folder, which must not stop a reset.
+function PCSX2QT_getResetBackupFolders($Request) {
+	try { $folders = @(PCSX2QT_getDataFolders $Request 'GameSettings', 'InputProfiles') }
+	catch {
+		[Console]::Error.WriteLine("Only the default folders are backed up: $($_.Exception.Message)")
+		$folders = @('\gamesettings', '\inputprofiles')
+	}
+	return @('\inis') + $folders
+}
+
+# Gives the PCSX2 in currentDirectory the shipped settings, in place. Writes only the backup and PCSX2.ini.
+# Returns the result object and nothing else.
+function Invoke-Pcsx2Reset($Request) {
+	$ErrorActionPreference = 'Stop'
+	$backup = $null
+	$failure = 'SettingsFailed'
+	try {
+		$current = Get-FullPath $Request.currentDirectory
+		$file = "$current\inis\PCSX2.ini"
+		Write-EngineProgress $Request.progressPath 'backup' 10
+		# Checked first, so that every try with a locked file does not add a backup.
+		Assert-Replaceable $file
+
+		$failure = 'BackupFailed'
+		$backup = Backup-Settings $current "$(Get-FullPath $Request.engineRoot)\Backups" (PCSX2QT_getResetBackupFolders $Request)
+
+		$failure = 'SettingsFailed'
+		Write-EngineProgress $Request.progressPath 'settings' 50
+		$null = PCSX2QT_resetSettings $Request $file
+
+		Write-EngineProgress $Request.progressPath 'done' 100
+		return New-EngineResult -Ok $true -Executable 'pcsx2-qt.exe' -Backup $backup
+	}
+	catch {
+		[Console]::Error.WriteLine("${failure}: $($_.Exception.Message)")
+		return New-EngineResult -Backup $backup -ErrorCode $failure
 	}
 }

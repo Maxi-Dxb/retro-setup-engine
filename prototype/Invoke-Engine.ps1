@@ -40,6 +40,17 @@ function Test-SeparateFolders($Data) {
     catch { return $false }
 }
 
+# A reset works in place, so it is only for the PCSX2 that is in the engine's own folder.
+function Test-ResetFolders($Data) {
+    if ($null -ne $Data.packageDirectory -or -not (Test-DrivePath $Data.currentDirectory)) { return $false }
+    try {
+        return (Test-PathInside $Data.currentDirectory $Data.engineRoot) -and
+            -not (Test-PathInside $Data.engineRoot $Data.currentDirectory) -and
+            [IO.File]::Exists("$(Get-FullPath $Data.currentDirectory)\pcsx2-qt.exe")
+    }
+    catch { return $false }
+}
+
 # resultPath is checked by the caller, because without it there is nowhere to report to.
 function Test-Request($Data) {
     $names = 'version', 'action', 'emulator', 'packageDirectory', 'currentDirectory', 'engineRoot', 'gamesRoot', 'resolution', 'progressPath'
@@ -51,11 +62,13 @@ function Test-Request($Data) {
     foreach ($name in 'action', 'emulator', 'resolution') {
         if ($Data.$name -isnot [string]) { return $false }
     }
-    if ($Data.action -cne 'setup' -or $Data.emulator -cne 'pcsx2') { return $false }
+    if (@('setup', 'reset') -cnotcontains $Data.action -or $Data.emulator -cne 'pcsx2') { return $false }
     if (@('720P', '1080P', '1440P', '4K') -cnotcontains $Data.resolution) { return $false }
-    foreach ($name in 'packageDirectory', 'engineRoot', 'gamesRoot', 'progressPath') {
+    foreach ($name in 'engineRoot', 'gamesRoot', 'progressPath') {
         if (-not (Test-DrivePath $Data.$name)) { return $false }
     }
+    if ($Data.action -ceq 'reset') { return Test-ResetFolders $Data }
+    if (-not (Test-DrivePath $Data.packageDirectory)) { return $false }
     if ($null -ne $Data.currentDirectory -and -not (Test-DrivePath $Data.currentDirectory)) { return $false }
     return [IO.Directory]::Exists($Data.packageDirectory) -and (Test-SeparateFolders $Data)
 }
@@ -98,6 +111,10 @@ function Invoke-Setup($Data) {
     return Invoke-Pcsx2Setup $Data
 }
 
+function Invoke-Reset($Data) {
+    return Invoke-Pcsx2Reset $Data
+}
+
 # Returns the exit code. Nothing else may be written to the output stream.
 function Invoke-Main([string]$Path) {
     $ErrorActionPreference = 'Stop'
@@ -108,7 +125,10 @@ function Invoke-Main([string]$Path) {
         if (Test-Elevated) { $result = New-EngineResult -ErrorCode 'Elevated' }
         elseif (-not (Test-Request $data)) { $result = New-EngineResult -ErrorCode 'BadRequest' }
         else {
-            try { $result = Invoke-Setup $data }
+            try {
+                if ($data.action -ceq 'reset') { $result = Invoke-Reset $data }
+                else { $result = Invoke-Setup $data }
+            }
             catch {
                 [Console]::Error.WriteLine($_.Exception.Message)
                 $result = New-EngineResult -ErrorCode 'SettingsFailed'

@@ -481,3 +481,43 @@ function Remove-IniValue([string]$File, [string]$Section, [string]$Key, [string]
     for ($number = $found.Count - 1; $number -ge 0; $number--) { $lines.RemoveAt($found[$number].Index) }
     Write-IniLines $File $lines
 }
+
+# Carries a section over from another ini. Keys that are in both get all the lines of the other file, keys that
+# are only in this one stay. Lines with damaged text are left out.
+function Copy-IniSection([string]$Source, [string]$File, [string]$Section, [string]$ExceptKey) {
+    $entries = @(ConvertFrom-IniLines (Read-IniLines $Source) | Where-Object {
+            $_.Section -eq $Section -and $_.Key -and $_.Key -ne $ExceptKey -and "$($_.Key)$($_.Value)" -notmatch '[\x00-\x1F\uFFFD]'
+        })
+    foreach ($group in @($entries | Group-Object Key)) {
+        $values = @($group.Group | ForEach-Object { $_.Value })
+        if ((@(Get-IniValues $File $Section $group.Name) -join "`n") -ceq ($values -join "`n")) { continue }
+        Remove-IniValue $File $Section $group.Name
+        foreach ($entry in $group.Group) { Add-IniValue $File $Section $entry.Key $entry.Value }
+    }
+}
+
+# Throws when the file is read-only or in use, so that a replacement could not succeed. Changes nothing.
+function Assert-Replaceable([string]$File) {
+    $ErrorActionPreference = 'Stop'
+    if ([IO.File]::Exists($File)) { [IO.File]::Open($File, 'Open', 'ReadWrite', 'Read').Dispose() }
+}
+
+# Puts a finished file in the place of another one, or in the empty place, in one step.
+function Move-OverFile([string]$New, [string]$File) {
+    $ErrorActionPreference = 'Stop'
+    # On the disk first, so a power cut after the swap cannot leave an empty file.
+    $stream = [IO.File]::Open($New, 'Open', 'ReadWrite', 'None')
+    try { $stream.Flush($true) } finally { $stream.Dispose() }
+    for ($attempt = 1; ; $attempt++) {
+        try {
+            # Windows can fail after it took the old file away. The next attempt then finds the place empty.
+            if ([IO.File]::Exists($File)) { [IO.File]::Replace($New, $File, [NullString]::Value) }
+            else { [IO.File]::Move($New, $File) }
+            return
+        }
+        catch {
+            if ($attempt -ge 10) { throw }
+            Start-Sleep -Milliseconds 200
+        }
+    }
+}
