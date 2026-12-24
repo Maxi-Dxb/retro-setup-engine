@@ -27,6 +27,7 @@ Made on 2026-12-24:
    there is a current install. In the second case only the values the launcher needs are changed.
 4. Settings that differ from EmuDeck's: the controller's face buttons use PCSX2's new names
    (`FaceSouth` and so on), the `ResetVM` shortcut is removed, `SetupWizardIncomplete = false` is added.
+   The Guide button no longer switches the analog sticks off, because launchers use it.
 5. Added `prototype/SafeFiles.ps1`: the settings backup, the save links and the ini edits.
 6. Added `prototype/Invoke-Engine.ps1`, the entry script.
 7. Added `tests/` (Pester 3.4) and this README.

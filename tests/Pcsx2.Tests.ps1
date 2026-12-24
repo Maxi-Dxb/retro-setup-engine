@@ -114,6 +114,8 @@ Describe 'First PCSX2 setup' {
         }
         Get-Text $ini | Should Not Match '/[ABXY]\b'
         Get-Text $ini | Should Not Match 'ResetVM'
+        # The launcher and Windows use the Guide button, so it must not switch the sticks off.
+        Get-Text $ini | Should Not Match 'Guide'
     }
 
     It 'leaves no EmuDeck path, and adds an empty portable.ini' {
