@@ -53,13 +53,16 @@ Until then it is `.retro-engine-copy-<8 hex digits>`; one left by a killed run i
 It works in place on the PCSX2 in `currentDirectory`, without a new package.
 
 1. **Backup:** the same as in setup. When it fails, nothing is changed.
-2. **Settings:** builds a new `PCSX2.ini` beside the old one, as a first setup would write it, and then swaps it in.
-   Until the swap the old file stays as it is.
+2. **Settings:** builds a new `PCSX2.ini` beside the old one, as a first setup would write it, and then swaps it in
+   with one rename. Until then, and when the rename fails, the old file stays as it is.
 
 The new file keeps from the old one: `[Folders]` except `Bios`, `[MemoryCards]`, `[Filenames]`, and the game folders
-in `[GameList]` (`RecursivePaths` and `Paths`). Damaged lines are left out, and without an old file nothing is kept.
+in `[GameList]` (`RecursivePaths` and `Paths`). `ExcludedPaths` is reset. Damaged lines are left out, and without an old file nothing is kept.
 Everything else stays as it is: saves, links, `gamesettings`, `inputprofiles`, cheats and textures.
 A read-only or locked `PCSX2.ini` gives `SettingsFailed` and stays as it is, in most cases before a backup is made.
+A link gives `SettingsFailed` too, because it could lead to the user's own PCSX2: any folder below `engineRoot` down to
+`inis`, or `PCSX2.ini` itself. A link above `engineRoot` is allowed.
+A killed reset can leave `PCSX2.ini.retro-engine-new`. It is never used, backed up or taken to a new install.
 
 ## Use
 

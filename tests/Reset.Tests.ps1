@@ -287,9 +287,30 @@ Describe 'Reset that fails' {
         $fresh = Get-Text $ini
         New-TestFile "$ini.retro-engine-new" 'half a fi'
         [IO.File]::SetAttributes("$ini.retro-engine-new", 'ReadOnly')
-        (Invoke-Reset $request).ok | Should Be $true
+        $result = Invoke-Reset $request
+        $result.ok | Should Be $true
         Get-Text $ini | Should Be $fresh
         [IO.File]::Exists("$ini.retro-engine-new") | Should Be $false
+        Get-Files $result.backup | Should Be "\inis\PCSX2.ini=$fresh"
+    }
+
+    It 'keeps such a leftover out of a later setup' {
+        foreach ($text in '', "[Folders]`r`nInputProfiles = inis") {
+            $request = New-UpdateRequest (New-TestFolder) $text
+            New-TestFile "$($request.currentDirectory)\inis\PCSX2.ini.retro-engine-new" 'half a fi'
+            $result = Invoke-Setup $request
+            $result.ok | Should Be $true
+            Get-Files $result.backup | Should Be "\inis\PCSX2.ini=$text"
+            @([IO.Directory]::GetFiles("$($request.packageDirectory)\inis")).Count | Should Be 1
+        }
+    }
+
+    It 'leaves no half-built file when there was no ini' {
+        $request = New-ResetRequest (New-TestFolder)
+        [IO.File]::Delete((Get-IniPath $request))
+        $request.resolution = 'none'
+        (Invoke-Reset $request).error | Should Be 'SettingsFailed'
+        Get-Files "$($request.currentDirectory)\inis" | Should Be ''
     }
 
     # Last, because a mock lasts until the end of the Describe block.
@@ -299,6 +320,123 @@ Describe 'Reset that fails' {
         Mock PCSX2QT_setHotkeys { throw 'no hotkeys' }
         $result = Assert-NothingChanged $dir $request 'SettingsFailed'
         Get-Files $result.backup | Should Be '\inis\PCSX2.ini=mine'
+    }
+}
+
+Describe 'Swap of the finished ini' {
+    AfterAll { Remove-TestFolder $script:testRoot }
+
+    It 'replaces a file or fills the empty place' {
+        $dir = New-TestFolder $script:oddName
+        New-TestFile "$dir\new" 'one'
+        Move-OverFile "$dir\new" "$dir\a.ini"
+        New-TestFile "$dir\new" 'two'
+        Move-OverFile "$dir\new" "$dir\a.ini"
+        Get-Files $dir | Should Be '\a.ini=two'
+    }
+
+    It 'never leaves the place empty, not even for a moment' {
+        $dir = New-TestFolder
+        New-TestFile "$dir\a.ini" 'start'
+        $shared = [hashtable]::Synchronized(@{ Stop = $false; Missing = 0; Looks = 0 })
+        $watcher = [PowerShell]::Create()
+        [void]$watcher.AddScript({
+                param($Folder, $Shared)
+                while (-not $Shared.Stop) {
+                    $Shared.Looks++
+                    if ([IO.Directory]::GetFiles($Folder, 'a.ini').Count -eq 0) { $Shared.Missing++ }
+                }
+            }).AddArgument($dir).AddArgument($shared)
+        $run = $watcher.BeginInvoke()
+        try {
+            foreach ($number in 1..300) {
+                New-TestFile "$dir\new" "text $number"
+                Move-OverFile "$dir\new" "$dir\a.ini"
+            }
+        }
+        finally { $shared.Stop = $true; [void]$watcher.EndInvoke($run); $watcher.Dispose() }
+        $shared.Looks | Should BeGreaterThan 100
+        $shared.Missing | Should Be 0
+        Get-Files $dir | Should Be '\a.ini=text 300'
+    }
+
+    It 'leaves the old file when the swap fails' {
+        $dir = New-TestFolder
+        New-TestFile "$dir\a.ini" 'old'
+        New-TestFile "$dir\new" 'new'
+        $lock = [IO.File]::Open("$dir\a.ini", 'Open', 'Read', 'ReadWrite')
+        try { { Move-OverFile "$dir\new" "$dir\a.ini" } | Should Throw } finally { $lock.Dispose() }
+        Get-Files $dir | Should Be '\a.ini=old|\new=new'
+    }
+
+    It 'tries again when the file is in use for a moment' {
+        $dir = New-TestFolder
+        New-TestFile "$dir\a.ini" 'old'
+        New-TestFile "$dir\new" 'new'
+        Mock Start-Sleep { $script:lock.Dispose() }
+        $script:lock = [IO.File]::Open("$dir\a.ini", 'Open', 'Read', 'ReadWrite')
+        try { Move-OverFile "$dir\new" "$dir\a.ini" } finally { $script:lock.Dispose() }
+        Get-Files $dir | Should Be '\a.ini=new'
+        $script:lock = [IO.File]::Open("$dir\a.ini", 'Open', 'Read', 'None')
+        try { Assert-Replaceable "$dir\a.ini" } finally { $script:lock.Dispose() }
+        Assert-MockCalled Start-Sleep -Times 2 -Exactly
+        # Waiting does not help with a read-only file.
+        [IO.File]::SetAttributes("$dir\a.ini", 'ReadOnly')
+        { Assert-Replaceable "$dir\a.ini" } | Should Throw
+        Assert-MockCalled Start-Sleep -Times 2 -Exactly
+    }
+}
+
+Describe 'Reset and links' {
+    AfterAll { Remove-TestFolder $script:testRoot }
+
+    # The user's own PCSX2 in Dir\own must stay as it is.
+    function Assert-LinkRefused([string]$Dir, $Request) {
+        $before = Get-Files "$Dir\own"
+        $result = Invoke-Reset $Request
+        $result.error | Should Be 'SettingsFailed'
+        $result.backup | Should Be $null
+        Get-Files "$Dir\own" | Should Be $before
+        Get-Backups $Request.engineRoot | Should Be 0
+    }
+
+    It 'refuses a link at inis, at the PCSX2 folder and above it' {
+        foreach ($place in 'Emulators\pcsx2\inis', 'Emulators\pcsx2', 'Emulators') {
+            $dir = New-TestFolder
+            $request = New-ResetRequest "$dir\engine" 'mine'
+            [IO.Directory]::Move("$dir\engine\$place", "$dir\own")
+            New-TestJunction "$dir\engine\$place" "$dir\own"
+            Assert-LinkRefused $dir $request
+        }
+    }
+
+    It 'refuses a PCSX2.ini that is a link' {
+        $dir = New-TestFolder
+        $request = New-ResetRequest "$dir\engine" 'mine'
+        $ini = Get-IniPath $request
+        New-TestFile "$dir\own\PCSX2.ini" 'theirs'
+        [IO.File]::Delete($ini)
+        $null = New-Item -ItemType SymbolicLink -Path $ini -Value "$dir\own\PCSX2.ini" -ErrorAction Stop
+        Assert-LinkRefused $dir $request
+        ([IO.FileInfo]$ini).LinkType | Should Be 'SymbolicLink'
+    }
+
+    It 'allows a link above the engine folder' {
+        $dir = New-TestFolder
+        $request = New-ResetRequest "$dir\real\engine" 'mine'
+        New-TestJunction "$dir\linked" "$dir\real"
+        $request.engineRoot = "$dir\linked\engine"
+        $request.currentDirectory = "$dir\linked\engine\Emulators\pcsx2"
+        (Invoke-Reset $request).ok | Should Be $true
+    }
+
+    It 'does not write through a leftover that is a link' {
+        $dir = New-TestFolder
+        $request = New-ResetRequest $dir 'mine'
+        New-TestFile "$dir\own\file" 'theirs'
+        $null = New-Item -ItemType SymbolicLink -Path "$(Get-IniPath $request).retro-engine-new" -Value "$dir\own\file" -ErrorAction Stop
+        (Invoke-Reset $request).ok | Should Be $true
+        Get-Files "$dir\own" | Should Be '\file=theirs'
     }
 }
 

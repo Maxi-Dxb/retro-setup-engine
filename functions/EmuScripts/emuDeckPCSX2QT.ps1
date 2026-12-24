@@ -231,19 +231,30 @@ function PCSX2QT_keepUserPlaces([string]$Old, [string]$File) {
 
 # Builds the new PCSX2.ini beside the old one and swaps it in when it is finished.
 function PCSX2QT_resetSettings($Request, [string]$File) {
-	$new = "$File.retro-engine-new"
-	[void][IO.Directory]::CreateDirectory([IO.Path]::GetDirectoryName($File))
+	$folder = [IO.Path]::GetDirectoryName($File)
+	$new = "$folder\$script:unfinishedIni"
+	[void][IO.Directory]::CreateDirectory($folder)
 	try {
-		# A killed run can leave one behind.
-		if ([IO.File]::Exists($new)) { [IO.File]::SetAttributes($new, 'Normal') }
-		[IO.File]::Copy("$script:PCSX2QT_settings\PCSX2.ini", $new, $true)
+		# A killed run can leave one behind. Deleted and not overwritten, because it could be a link.
+		if ([IO.File]::Exists($new)) {
+			[IO.File]::SetAttributes($new, 'Normal')
+			[IO.File]::Delete($new)
+		}
+		[IO.File]::Copy("$script:PCSX2QT_settings\PCSX2.ini", $new, $false)
 		[IO.File]::SetAttributes($new, 'Normal')
 		PCSX2QT_setResolution $new $Request.resolution
 		PCSX2QT_setNeededValues $new $Request $true
 		if ([IO.File]::Exists($File)) { PCSX2QT_keepUserPlaces $File $new }
 		Move-OverFile $new $File
 	}
-	finally { if ([IO.File]::Exists($File)) { [IO.File]::Delete($new) } }
+	finally { [IO.File]::Delete($new) }
+}
+
+# Throws when the ini is reached through a link below the engine folder: it could be the user's own PCSX2.
+function PCSX2QT_assertNoLink([string]$Root, [string]$File) {
+	$link = Find-Link $Root ([IO.Path]::GetDirectoryName($File).Substring($Root.Length))
+	if ($link) { throw "$Root$link is a link" }
+	if (Test-FileLink $File) { throw "$File is a link" }
 }
 
 # The folders setup backs up. A damaged ini can name an impossible folder, which must not stop a reset.
@@ -264,13 +275,15 @@ function Invoke-Pcsx2Reset($Request) {
 	$failure = 'SettingsFailed'
 	try {
 		$current = Get-FullPath $Request.currentDirectory
+		$root = Get-FullPath $Request.engineRoot
 		$file = "$current\inis\PCSX2.ini"
 		Write-EngineProgress $Request.progressPath 'backup' 10
+		PCSX2QT_assertNoLink $root $file
 		# Checked first, so that every try with a locked file does not add a backup.
 		Assert-Replaceable $file
 
 		$failure = 'BackupFailed'
-		$backup = Backup-Settings $current "$(Get-FullPath $Request.engineRoot)\Backups" (PCSX2QT_getResetBackupFolders $Request)
+		$backup = Backup-Settings $current "$root\Backups" (PCSX2QT_getResetBackupFolders $Request)
 
 		$failure = 'SettingsFailed'
 		Write-EngineProgress $Request.progressPath 'settings' 50

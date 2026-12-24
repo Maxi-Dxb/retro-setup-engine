@@ -54,6 +54,12 @@ function Find-Link([string]$Root, [string]$Relative) {
     return $null
 }
 
+# A file that is a symbolic link. A OneDrive placeholder is a reparse point too, but not a link.
+function Test-FileLink([string]$Path) {
+    if (-not [IO.File]::Exists($Path) -or -not ([IO.File]::GetAttributes($Path) -band [IO.FileAttributes]::ReparsePoint)) { return $false }
+    return ([IO.FileInfo]$Path).LinkType -eq 'SymbolicLink'
+}
+
 function New-Junction([string]$Path, [string]$Target) {
     $ErrorActionPreference = 'Stop'
     # Windows PowerShell 5.1 reads -Value as a wildcard pattern, so "[1]" in a folder name must be escaped.
@@ -179,6 +185,14 @@ function Get-FileTree([string]$Path, [switch]$SkipLinks) {
 
 # --- Settings ----------------------------------------------------------------
 
+# The name of a PCSX2.ini that a reset is still building. A killed run leaves one behind, maybe half-built,
+# so it is never used, backed up or taken to a new install.
+$script:unfinishedIni = 'PCSX2.ini.retro-engine-new'
+
+function Test-UnfinishedIni([string]$Path) {
+    return [IO.Path]::GetFileName($Path) -eq $script:unfinishedIni
+}
+
 # Copies the settings folders into a new folder below the backup root and returns that folder, or $null
 # when there are none. Folders are paths below the current install. Except for inis itself, a linked folder
 # is left out: setup never changes what it points to.
@@ -189,7 +203,9 @@ function Backup-Settings([string]$CurrentDirectory, [string]$BackupRoot, [string
     foreach ($folder in $Folders) {
         if (-not [IO.Directory]::Exists("$CurrentDirectory$folder")) { continue }
         if ($folder -ne '\inis' -and (Find-Link $CurrentDirectory $folder)) { continue }
-        foreach ($file in (Get-FileTree "$CurrentDirectory$folder" -SkipLinks).Files) { [void]$files.Add("$folder$file") }
+        foreach ($file in (Get-FileTree "$CurrentDirectory$folder" -SkipLinks).Files) {
+            if (-not (Test-UnfinishedIni $file)) { [void]$files.Add("$folder$file") }
+        }
     }
     if ($files.Count -eq 0) { return $null }
 
@@ -207,6 +223,7 @@ function Copy-SettingsFolder([string]$Source, [string]$Target) {
     # Never write through a link: it could lead to the user's own files.
     if (Test-FolderLink $Target) { [IO.Directory]::Delete($Target, $false) }
     foreach ($file in (Get-FileTree $Source).Files) {
+        if (Test-UnfinishedIni $file) { continue }
         [void][IO.Directory]::CreateDirectory([IO.Path]::GetDirectoryName("$Target$file"))
         if ([IO.File]::Exists("$Target$file")) { [IO.File]::SetAttributes("$Target$file", 'Normal') }
         [IO.File]::Copy("$Source$file", "$Target$file", $true)
@@ -238,6 +255,7 @@ function Get-UserItems([string]$Root, [string[]]$Folders) {
         }
         [pscustomobject]@{ Kind = 'Folder'; Path = $folder; Target = $null; Length = 0 }
         foreach ($item in ([IO.DirectoryInfo]"$Root$folder").GetFileSystemInfos()) {
+            if (Test-UnfinishedIni $item.Name) { continue }
             if ($item -is [IO.FileInfo]) { [pscustomobject]@{ Kind = 'File'; Path = "$folder\$($item.Name)"; Target = $null; Length = $item.Length } }
             else { $waiting.Enqueue("$folder\$($item.Name)") }
         }
@@ -496,28 +514,58 @@ function Copy-IniSection([string]$Source, [string]$File, [string]$Section, [stri
     }
 }
 
-# Throws when the file is read-only or in use, so that a replacement could not succeed. Changes nothing.
+# Throws when the file is read-only or stays in use, so that a replacement could not succeed. Changes nothing.
 function Assert-Replaceable([string]$File) {
     $ErrorActionPreference = 'Stop'
-    if ([IO.File]::Exists($File)) { [IO.File]::Open($File, 'Open', 'ReadWrite', 'Read').Dispose() }
+    if (-not [IO.File]::Exists($File)) { return }
+    for ($attempt = 1; ; $attempt++) {
+        try { [IO.File]::Open($File, 'Open', 'ReadWrite', 'Read').Dispose(); return }
+        catch [IO.IOException] {
+            # A virus scanner can hold it for a moment. A read-only file is another error and fails at once.
+            if ($attempt -ge 10) { throw }
+            Start-Sleep -Milliseconds 200
+        }
+    }
 }
 
-# Puts a finished file in the place of another one, or in the empty place, in one step.
+# .NET Framework has no rename that replaces a file: File.Replace takes the old one away first, and a kill at
+# that moment loses it. Returns the Windows error code, 0 when it worked.
+function Rename-OverFile([string]$New, [string]$File) {
+    $ErrorActionPreference = 'Stop'
+    if (-not ('RetroEngine.NativeFile' -as [type])) {
+        Add-Type -TypeDefinition @'
+using System.Runtime.InteropServices;
+namespace RetroEngine {
+    public static class NativeFile {
+        [DllImport("kernel32.dll", EntryPoint = "MoveFileExW", CharSet = CharSet.Unicode, ExactSpelling = true, SetLastError = true)]
+        [return: MarshalAs(UnmanagedType.Bool)]
+        private static extern bool MoveFileEx(string from, string to, uint flags);
+
+        // 1 = MOVEFILE_REPLACE_EXISTING, 8 = MOVEFILE_WRITE_THROUGH. Without 2 it never becomes a copy.
+        public static int Replace(string from, string to) {
+            return MoveFileEx(from, to, 1 | 8) ? 0 : Marshal.GetLastWin32Error();
+        }
+    }
+}
+'@
+    }
+    return [RetroEngine.NativeFile]::Replace($New, $File)
+}
+
+# Puts a finished file in the place of another one, or in the empty place, with one rename. Both must be in the
+# same folder. When it fails, both files are still there.
 function Move-OverFile([string]$New, [string]$File) {
     $ErrorActionPreference = 'Stop'
     # On the disk first, so a power cut after the swap cannot leave an empty file.
     $stream = [IO.File]::Open($New, 'Open', 'ReadWrite', 'None')
     try { $stream.Flush($true) } finally { $stream.Dispose() }
     for ($attempt = 1; ; $attempt++) {
-        try {
-            # Windows can fail after it took the old file away. The next attempt then finds the place empty.
-            if ([IO.File]::Exists($File)) { [IO.File]::Replace($New, $File, [NullString]::Value) }
-            else { [IO.File]::Move($New, $File) }
-            return
+        $code = Rename-OverFile $New $File
+        if ($code -eq 0) { return }
+        # 5, 32 and 33: Windows gives any of them for a file that is in use.
+        if ($attempt -ge 10 -or @(5, 32, 33) -notcontains $code) {
+            throw "$File was not replaced: $((New-Object ComponentModel.Win32Exception $code).Message)"
         }
-        catch {
-            if ($attempt -ge 10) { throw }
-            Start-Sleep -Milliseconds 200
-        }
+        Start-Sleep -Milliseconds 200
     }
 }
